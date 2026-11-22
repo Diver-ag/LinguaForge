@@ -178,6 +178,214 @@ export async function downloadBackupFile(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
+export interface EmergencyBackupResult {
+  json: string;
+  fileName: string;
+  counts: {
+    cards: number;
+    reviewLogs: number;
+    lookups: number;
+    documents: number;
+    wordStatuses: number;
+  };
+}
+
+async function readAllFromRawIdbStore(
+  idb: IDBDatabase,
+  storeName: string
+): Promise<any[]> {
+  if (!idb.objectStoreNames.contains(storeName)) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = idb.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function readEmergencyTablesViaRawIndexedDB(dbName = 'LinguaForgeDB'): Promise<{
+  documents: any[];
+  wordStatuses: any[];
+  lookups: any[];
+  cards: any[];
+  reviewLogs: any[];
+  flashcards: any[];
+  decks: any[];
+  settings: any[];
+  installedPacks: any[];
+}> {
+  if (typeof indexedDB === 'undefined') {
+    throw new Error('IndexedDB is unavailable in this environment.');
+  }
+
+  const idb = await new Promise<IDBDatabase>((resolve, reject) => {
+    // Open WITHOUT specifying a version number so it opens the existing database
+    // on disk at its current version without triggering an upgradeneeded transaction.
+    const req = indexedDB.open(dbName);
+    const timeout = setTimeout(() => {
+      reject(
+        new Error(
+          'Timed out trying to read the local database directly. Close other LinguaForge tabs and retry.'
+        )
+      );
+    }, 10_000);
+
+    req.onsuccess = () => {
+      clearTimeout(timeout);
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      clearTimeout(timeout);
+      reject(req.error || new Error('Could not open local IndexedDB database for backup.'));
+    };
+    req.onblocked = () => {
+      clearTimeout(timeout);
+      reject(new Error('Local database read is blocked by another open tab.'));
+    };
+  });
+
+  try {
+    const [
+      documents,
+      wordStatuses,
+      lookups,
+      cards,
+      reviewLogs,
+      flashcards,
+      decks,
+      settings,
+      installedPacks,
+    ] = await Promise.all([
+      readAllFromRawIdbStore(idb, 'documents'),
+      readAllFromRawIdbStore(idb, 'wordStatuses'),
+      readAllFromRawIdbStore(idb, 'lookups'),
+      readAllFromRawIdbStore(idb, 'cards'),
+      readAllFromRawIdbStore(idb, 'reviewLogs'),
+      readAllFromRawIdbStore(idb, 'flashcards'),
+      readAllFromRawIdbStore(idb, 'decks'),
+      readAllFromRawIdbStore(idb, 'settings'),
+      readAllFromRawIdbStore(idb, 'installedPacks'),
+    ]);
+    return {
+      documents,
+      wordStatuses,
+      lookups,
+      cards,
+      reviewLogs,
+      flashcards,
+      decks,
+      settings,
+      installedPacks,
+    };
+  } finally {
+    try {
+      idb.close();
+    } catch {
+      // Ignore close error
+    }
+  }
+}
+
+/**
+ * Best-effort backup export used when normal DB opening fails or times out.
+ * Reads cards, reviewLogs, lookups (history), documents (texts), and wordStatuses.
+ */
+export async function exportEmergencyBackup(dbName = 'LinguaForgeDB'): Promise<EmergencyBackupResult> {
+  let documents: any[] = [];
+  let wordStatuses: any[] = [];
+  let lookups: any[] = [];
+  let cards: any[] = [];
+  let reviewLogs: any[] = [];
+  let flashcards: any[] = [];
+  let decks: any[] = [];
+  let settings: any[] = [];
+  let installedPacks: any[] = [];
+
+  if (db.isOpen() && db.name === dbName) {
+    [
+      documents,
+      wordStatuses,
+      lookups,
+      cards,
+      reviewLogs,
+      flashcards,
+      decks,
+      settings,
+      installedPacks,
+    ] = await Promise.all([
+      db.documents.toArray().catch(() => []),
+      db.wordStatuses.toArray().catch(() => []),
+      db.lookups.toArray().catch(() => []),
+      db.cards.toArray().catch(() => []),
+      db.reviewLogs.toArray().catch(() => []),
+      db.flashcards.toArray().catch(() => []),
+      db.decks.toArray().catch(() => []),
+      db.settings.toArray().catch(() => []),
+      db.installedPacks.toArray().catch(() => []),
+    ]);
+  } else {
+    ({
+      documents,
+      wordStatuses,
+      lookups,
+      cards,
+      reviewLogs,
+      flashcards,
+      decks,
+      settings,
+      installedPacks,
+    } = await readEmergencyTablesViaRawIndexedDB(dbName));
+  }
+
+  const backup: LinguaForgeBackupData = {
+    version: 2,
+    appName: 'LinguaForge',
+    exportedAt: new Date().toISOString(),
+    documents,
+    wordStatuses,
+    lookups,
+    settings,
+    flashcards,
+    decks,
+    cards,
+    reviewLogs: reviewLogs.filter((r: any) => !r?.isDemo),
+    installedLanguagePacks: installedPacks,
+    eventLogs: [],
+  };
+
+  const fileName = `linguaforge-emergency-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  return {
+    json: JSON.stringify(backup, null, 2),
+    fileName,
+    counts: {
+      cards: cards.length || flashcards.length,
+      reviewLogs: reviewLogs.length,
+      lookups: lookups.length,
+      documents: documents.length,
+      wordStatuses: wordStatuses.length,
+    },
+  };
+}
+
+export async function downloadEmergencyBackupFile(): Promise<EmergencyBackupResult> {
+  const result = await exportEmergencyBackup();
+  const blob = new Blob([result.json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = result.fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return result;
+}
+
 export async function restoreFromBackup(jsonData: string): Promise<{ success: boolean; message: string }> {
   try {
     const data = JSON.parse(jsonData) as Partial<LinguaForgeBackupData>;

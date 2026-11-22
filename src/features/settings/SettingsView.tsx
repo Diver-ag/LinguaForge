@@ -1,6 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { db, type DeckItem } from '../../db/db';
+import {
+  clearLastDbError,
+  db,
+  getDatabaseStatus,
+  type DatabaseStatusReport,
+  type DeckItem,
+} from '../../db/db';
+import {
+  getDbOptimizationProgress,
+  loadSavedDbOptimizationCheckpoint,
+  runDbOptimizationJob,
+  subscribeDbOptimizationProgress,
+  type DbOptimizationProgress,
+} from '../../core/dbOptimizer';
 import { ensureDefaultDeck } from '../../db/cards';
 import {
   DEFAULT_DEVELOPER_SETTINGS,
@@ -78,6 +91,7 @@ import {
   Square as StopIcon,
   WifiOff,
   Globe,
+  Database,
 } from 'lucide-react';
 
 export const SettingsView: React.FC = () => {
@@ -126,6 +140,11 @@ export const SettingsView: React.FC = () => {
   const [demoMessage, setDemoMessage] = useState<string | null>(null);
   const [manifestUrlInput, setManifestUrlInput] = useState<string>(DEFAULT_HOSTED_MANIFEST_URL);
   const [manifestSavedToast, setManifestSavedToast] = useState<string | null>(null);
+  const [dbStatus, setDbStatus] = useState<DatabaseStatusReport | null>(null);
+  const [isLoadingDbStatus, setIsLoadingDbStatus] = useState(false);
+  const [optProgress, setOptProgress] = useState<DbOptimizationProgress>(() =>
+    getDbOptimizationProgress()
+  );
 
   const [apiKey, setApiKey] = useState('');
   const [isSavingKey, setIsSavingKey] = useState(false);
@@ -176,7 +195,41 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  const refreshDatabaseStatus = async () => {
+    setIsLoadingDbStatus(true);
+    try {
+      const [status, savedCp] = await Promise.all([
+        getDatabaseStatus(),
+        loadSavedDbOptimizationCheckpoint(),
+      ]);
+      setDbStatus(status);
+      if (savedCp && getDbOptimizationProgress().status === 'idle') {
+        const pct =
+          savedCp.status === 'completed'
+            ? 100
+            : savedCp.totalRows > 0
+            ? Math.min(99, Math.round((savedCp.processedRows / savedCp.totalRows) * 100))
+            : 0;
+        setOptProgress({
+          status: savedCp.status,
+          phase: savedCp.phase,
+          percent: pct,
+          processedRows: savedCp.processedRows,
+          totalRows: savedCp.totalRows,
+          updatedRows: savedCp.updatedRows,
+          lastError: savedCp.lastError ?? null,
+        });
+      }
+    } catch (e) {
+      console.error('Failed to load database status:', e);
+    } finally {
+      setIsLoadingDbStatus(false);
+    }
+  };
+
   useEffect(() => {
+    const unsubOpt = subscribeDbOptimizationProgress(setOptProgress);
+
     async function loadData() {
       const key = await getStoredApiKey();
       setApiKey(key);
@@ -209,8 +262,13 @@ export const SettingsView: React.FC = () => {
       setDemoStatus(loadedDemoStatus);
 
       loadDiagnostics();
+      refreshDatabaseStatus();
     }
     loadData();
+
+    return () => {
+      unsubOpt();
+    };
   }, []);
 
   useEffect(() => {
@@ -1888,6 +1946,125 @@ export const SettingsView: React.FC = () => {
                   {demoMessage}
                 </div>
               )}
+
+              {/* Database Status Panel */}
+              <div className="p-4 rounded-2xl bg-[var(--surface-muted)]/70 border border-[var(--border)] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Database className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                    <h3 className="font-bold text-sm text-[var(--text)]">Database status</h3>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        runDbOptimizationJob({ force: true })
+                          .then(() => refreshDatabaseStatus())
+                          .catch(console.error);
+                      }}
+                      disabled={optProgress.status === 'running'}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-muted)] disabled:opacity-50 text-[11px] font-semibold text-[var(--text)] transition"
+                    >
+                      Re-run optimization
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => refreshDatabaseStatus()}
+                      disabled={isLoadingDbStatus}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-muted)] disabled:opacity-50 text-[11px] font-semibold text-[var(--text)] transition"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isLoadingDbStatus ? 'animate-spin' : ''}`} />
+                      Refresh
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="p-2.5 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+                    <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] font-semibold">
+                      Schema version
+                    </div>
+                    <div className="font-mono font-bold text-sm text-[var(--text)] mt-0.5">
+                      v{dbStatus?.schemaVersion ?? db.verno ?? 16}{' '}
+                      <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                        ({dbStatus?.isOpen ? 'open' : 'closed'})
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+                    <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] font-semibold">
+                      Background optimization
+                    </div>
+                    <div className="font-mono font-bold text-sm text-[var(--text)] mt-0.5">
+                      {optProgress.status === 'running'
+                        ? `Optimizing: ${optProgress.percent}%`
+                        : optProgress.status === 'completed'
+                        ? 'Completed (100%)'
+                        : optProgress.status === 'error'
+                        ? 'Error'
+                        : 'Idle'}
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)] tabular-nums">
+                      Phase: {optProgress.phase} · {optProgress.processedRows.toLocaleString()} /{' '}
+                      {optProgress.totalRows.toLocaleString()} rows
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-[var(--surface)] border border-[var(--border)]">
+                    <div className="text-[10px] uppercase tracking-wider text-[var(--text-muted)] font-semibold">
+                      Last error
+                    </div>
+                    {dbStatus?.lastError ? (
+                      <div className="space-y-0.5 mt-0.5">
+                        <div className="text-[11px] font-mono text-rose-700 dark:text-rose-300 break-words">
+                          {dbStatus.lastError.message}
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                          <span>{new Date(dbStatus.lastError.timestamp).toLocaleString()}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearLastDbError();
+                              refreshDatabaseStatus();
+                            }}
+                            className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="text-xs font-medium text-emerald-700 dark:text-emerald-300 mt-0.5">
+                        None
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {dbStatus && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                      Table row counts ({dbStatus.totalRows.toLocaleString()} total rows)
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+                      {Object.entries(dbStatus.tableCounts).map(([tableName, count]) => (
+                        <div
+                          key={tableName}
+                          className="px-2.5 py-1.5 rounded-xl bg-[var(--surface)] border border-[var(--border)] flex items-center justify-between gap-2"
+                        >
+                          <span className="font-mono text-[11px] text-[var(--text-secondary)] truncate">
+                            {tableName}
+                          </span>
+                          <span className="font-mono font-bold text-[11px] text-[var(--text)] tabular-nums">
+                            {count.toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </section>

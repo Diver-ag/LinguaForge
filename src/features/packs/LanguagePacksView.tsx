@@ -41,7 +41,6 @@ import {
 import { LanguagePackManagerGrid } from './LanguagePackManagerGrid';
 import {
   DEFAULT_HOSTED_MANIFEST_URL,
-  fetchHostedCatalogManifest,
   getCachedHostedManifest,
   getHostedCreditsCache,
   getHostedManifestUrl,
@@ -303,12 +302,6 @@ export const LanguagePacksView: React.FC = () => {
       setHostedCreditsCache(creditsMap);
       if (cachedManifest?.manifest) {
         setHostedManifest(cachedManifest.manifest);
-      } else {
-        fetchHostedCatalogManifest({ manifestUrl: manifestUrlVal })
-          .then((res) => {
-            if (res.manifest) setHostedManifest(res.manifest);
-          })
-          .catch(() => {});
       }
 
       // 4b. Stored Kanji counts & breakdown (Requirement 2)

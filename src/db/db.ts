@@ -346,6 +346,118 @@ export interface FrequencyEntryItem {
   updatedAt: number;
 }
 
+export const DB_BLOCKED_MESSAGE =
+  'Another tab is using an older version. Close other LinguaForge tabs and reload.';
+
+export const DEFAULT_DB_OPEN_TIMEOUT_MS = 60_000;
+const LAST_DB_ERROR_STORAGE_KEY = 'linguaforge:lastDbError';
+
+export interface LastDbErrorInfo {
+  message: string;
+  reason: string;
+  timestamp: number;
+}
+
+export interface DatabaseConflictState {
+  blocked: boolean;
+  reason: 'blocked' | 'versionchange' | 'open-error' | null;
+  message: string | null;
+}
+
+type DatabaseConflictListener = (state: DatabaseConflictState) => void;
+
+let currentDbConflict: DatabaseConflictState = {
+  blocked: false,
+  reason: null,
+  message: null,
+};
+
+let lastDbErrorMemory: LastDbErrorInfo | null = null;
+
+export function recordLastDbError(message: string, reason = 'error'): LastDbErrorInfo {
+  const info: LastDbErrorInfo = {
+    message: String(message || 'Unknown database error'),
+    reason,
+    timestamp: Date.now(),
+  };
+  lastDbErrorMemory = info;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LAST_DB_ERROR_STORAGE_KEY, JSON.stringify(info));
+    }
+  } catch {
+    // Ignore storage quota or SSR errors
+  }
+  return info;
+}
+
+export function getLastDbError(): LastDbErrorInfo | null {
+  if (lastDbErrorMemory) return lastDbErrorMemory;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(LAST_DB_ERROR_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<LastDbErrorInfo>;
+        if (parsed && typeof parsed.message === 'string') {
+          lastDbErrorMemory = {
+            message: parsed.message,
+            reason: typeof parsed.reason === 'string' ? parsed.reason : 'error',
+            timestamp: typeof parsed.timestamp === 'number' ? parsed.timestamp : Date.now(),
+          };
+          return lastDbErrorMemory;
+        }
+      }
+    }
+  } catch {
+    // Ignore storage/parse errors
+  }
+  return null;
+}
+
+export function clearLastDbError(): void {
+  lastDbErrorMemory = null;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(LAST_DB_ERROR_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const dbConflictListeners = new Set<DatabaseConflictListener>();
+
+function emitDbConflict(next: DatabaseConflictState): void {
+  currentDbConflict = next;
+  if (next.blocked && next.message) {
+    recordLastDbError(next.message, next.reason || 'blocked');
+  }
+  for (const listener of dbConflictListeners) {
+    try {
+      listener(next);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function getDatabaseConflictState(): DatabaseConflictState {
+  return currentDbConflict;
+}
+
+export function clearDatabaseConflictState(): void {
+  if (currentDbConflict.blocked || currentDbConflict.reason || currentDbConflict.message) {
+    emitDbConflict({ blocked: false, reason: null, message: null });
+  }
+}
+
+export function subscribeDatabaseConflict(listener: DatabaseConflictListener): () => void {
+  dbConflictListeners.add(listener);
+  return () => {
+    dbConflictListeners.delete(listener);
+  };
+}
+
 export class LinguaForgeDatabase extends Dexie {
   documents!: Table<DocumentItem, number>;
   wordStatuses!: Table<WordStatusItem, number>;
@@ -370,6 +482,38 @@ export class LinguaForgeDatabase extends Dexie {
 
   constructor() {
     super('LinguaForgeDB');
+
+    this.on('blocked', () => {
+      try {
+        this.close({ disableAutoOpen: true });
+      } catch {
+        // Ignore close errors
+      }
+      emitDbConflict({
+        blocked: true,
+        reason: 'blocked',
+        message: DB_BLOCKED_MESSAGE,
+      });
+    });
+
+    this.on('versionchange', () => {
+      try {
+        this.close({ disableAutoOpen: true });
+      } catch {
+        try {
+          this.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      emitDbConflict({
+        blocked: true,
+        reason: 'versionchange',
+        message: DB_BLOCKED_MESSAGE,
+      });
+      return false;
+    });
+
     this.version(1).stores({
       documents: '++id, languageId, title, createdAt, updatedAt',
       wordStatuses: '++id, [word+languageId], word, languageId, status, updatedAt',
@@ -389,58 +533,6 @@ export class LinguaForgeDatabase extends Dexie {
     this.version(4).stores({
       jmdictEntries: 'id, languageCode, *forms, *importIds, *kinds, priorityScore',
       imports: 'importId, [languageCode+kind], languageCode, kind, fingerprint, date',
-    }).upgrade(async (trans) => {
-      const jmdictTable = trans.table('jmdictEntries');
-      const importsTable = trans.table('imports');
-      const metaTable = trans.table('dictionaryMeta');
-      const importedDataTable = trans.table('importedData');
-
-      const defaultImportId = 'legacy-jmdict-ja';
-      let hasExistingEntries = false;
-
-      await jmdictTable.toCollection().modify((entry: any) => {
-        hasExistingEntries = true;
-        if (!entry.languageCode) entry.languageCode = 'ja';
-        if (!entry.importIds || entry.importIds.length === 0) {
-          entry.importIds = [defaultImportId];
-        }
-        if (!entry.kinds || entry.kinds.length === 0) {
-          entry.kinds = ['dictionary'];
-        }
-      });
-
-      if (hasExistingEntries) {
-        const meta = await metaTable.get('ja').catch(() => null);
-        const count = await jmdictTable.count();
-        await importsTable.put({
-          importId: defaultImportId,
-          languageCode: 'ja',
-          kind: 'dictionary',
-          fileName: meta?.fileName || 'jmdict-eng-legacy.json',
-          fileSize: meta?.sizeBytes || count * 220,
-          fingerprint: 'legacy-fingerprint-' + count,
-          date: meta?.importedAt || Date.now(),
-          entryCount: count,
-          version: meta?.version || 'legacy',
-        }).catch(() => {});
-      }
-
-      // Also migrate any records from old importedData table
-      const oldImports = await importedDataTable.toArray().catch(() => []);
-      for (const imp of oldImports) {
-        const impId = `imp-${imp.id || Date.now()}`;
-        await importsTable.put({
-          importId: impId,
-          languageCode: imp.languageId || 'ja',
-          kind: imp.type || 'dictionary',
-          fileName: imp.fileName || 'imported.json',
-          fileSize: imp.sizeBytes || 0,
-          fingerprint: `fingerprint-${imp.fileName}-${imp.entryCount}`,
-          date: imp.importedAt || Date.now(),
-          entryCount: imp.entryCount || 0,
-          version: imp.version,
-        }).catch(() => {});
-      }
     });
 
     this.version(5).stores({
@@ -451,118 +543,18 @@ export class LinguaForgeDatabase extends Dexie {
       kanjiEntries: 'character, jlptLevel, *importIds',
     });
 
-    this.version(7)
-      .stores({
-        decks: 'id, languageId, name, createdAt',
-        cards:
-          'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, createdAt, updatedAt',
-        reviewLogs: 'id, cardId, reviewedAt, state',
-      })
-      .upgrade(async (trans) => {
-        const decksTable = trans.table('decks');
-        const cardsTable = trans.table('cards');
-        const flashcardsTable = trans.table('flashcards');
+    this.version(7).stores({
+      decks: 'id, languageId, name, createdAt',
+      cards:
+        'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, createdAt, updatedAt',
+      reviewLogs: 'id, cardId, reviewedAt, state',
+    });
 
-        const existingFlashcards = (await flashcardsTable.toArray().catch(() => [])) as FlashcardItem[];
-        const langIds = new Set<string>(['ja', 'es']);
-        for (const fc of existingFlashcards) {
-          if (fc.languageId) langIds.add(fc.languageId);
-        }
-
-        const now = Date.now();
-        for (const langId of langIds) {
-          const defaultDeckId = `default-${langId}`;
-          const existingDeck = await decksTable.get(defaultDeckId).catch(() => null);
-          if (!existingDeck) {
-            await decksTable.put({
-              id: defaultDeckId,
-              name: 'Default',
-              languageId: langId,
-              createdAt: now,
-              description: 'Default vocabulary deck',
-            });
-          }
-        }
-
-        if (existingFlashcards.length > 0) {
-          const migratedCards: CardItem[] = existingFlashcards.map((fc, idx) => {
-            const langId = fc.languageId || 'ja';
-            const created = fc.createdAt || now;
-            return {
-              id: fc.id !== undefined ? `card-legacy-${fc.id}` : `card-legacy-${now}-${idx}`,
-              deckId: `default-${langId}`,
-              languageId: langId,
-              cardType: 'word_to_meaning',
-              word: fc.word || '',
-              lemma: fc.lemma || fc.word || '',
-              reading: fc.reading || '',
-              furiganaSegments: fc.furiganaSegments,
-              meaning: fc.meaning || '',
-              partOfSpeech: '',
-              level: fc.level || '',
-              frequencyBand: '',
-              sentence: fc.sentence || '',
-              sentenceFuriganaSegments: fc.sentenceFuriganaSegments,
-              sourceDocTitle: fc.sourceDocTitle || '',
-              sourceDocId: undefined,
-              tags: [],
-              notes: '',
-              createdAt: created,
-              updatedAt: created,
-              suspended: false,
-              buried: false,
-              due: undefined,
-              stability: undefined,
-              difficulty: undefined,
-              reps: undefined,
-              lapses: undefined,
-              state: undefined,
-              lastReview: undefined,
-            };
-          });
-          await cardsTable.bulkPut(migratedCards);
-        }
-      });
-
-    this.version(8)
-      .stores({
-        cards:
-          'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, buriedUntil, state, due, createdAt, updatedAt',
-        reviewLogs: 'id, cardId, deckId, languageId, reviewedAt, state',
-      })
-      .upgrade(async (trans) => {
-        const cardsTable = trans.table('cards');
-        const now = Date.now();
-        await cardsTable.toCollection().modify((card: any) => {
-          if (card.state === undefined || card.state === null) {
-            card.state = 0; // State.New
-          }
-          if (card.stability === undefined || card.stability === null) {
-            card.stability = 0;
-          }
-          if (card.difficulty === undefined || card.difficulty === null) {
-            card.difficulty = 0;
-          }
-          if (card.reps === undefined || card.reps === null) {
-            card.reps = 0;
-          }
-          if (card.lapses === undefined || card.lapses === null) {
-            card.lapses = 0;
-          }
-          if (card.scheduledDays === undefined || card.scheduledDays === null) {
-            card.scheduledDays = 0;
-          }
-          if (card.elapsedDays === undefined || card.elapsedDays === null) {
-            card.elapsedDays = 0;
-          }
-          if (card.learningSteps === undefined || card.learningSteps === null) {
-            card.learningSteps = 0;
-          }
-          if (card.due === undefined || card.due === null) {
-            card.due = card.createdAt || now;
-          }
-        });
-      });
+    this.version(8).stores({
+      cards:
+        'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, buriedUntil, state, due, createdAt, updatedAt',
+      reviewLogs: 'id, cardId, deckId, languageId, reviewedAt, state',
+    });
 
     this.version(9).stores({
       reviewLogs:
@@ -585,33 +577,9 @@ export class LinguaForgeDatabase extends Dexie {
         'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, buriedUntil, state, due, exportedAt, createdAt, updatedAt',
     });
 
-    this.version(13)
-      .stores({
-        installedPacks: 'languageId, installedAt, updatedAt, version',
-      })
-      .upgrade(async (trans) => {
-        const installedTable = trans.table('installedPacks');
-        const existingJa = await installedTable.get('ja').catch(() => null);
-        if (!existingJa) {
-          const jmdictCount = await trans
-            .table('jmdictEntries')
-            .where('languageCode')
-            .equals('ja')
-            .count()
-            .catch(() => 0);
-          const now = Date.now();
-          await installedTable.put({
-            languageId: 'ja',
-            version: '1.0.4',
-            installedAt: now,
-            updatedAt: now,
-            source: jmdictCount > 0 ? 'cloud' : 'bundled',
-            entryCount: jmdictCount,
-            sizeBytes: jmdictCount > 0 ? 15728640 : 0,
-            subpacks: jmdictCount > 0 ? ['jmdict-core'] : ['bundled-starter'],
-          });
-        }
-      });
+    this.version(13).stores({
+      installedPacks: 'languageId, installedAt, updatedAt, version',
+    });
 
     this.version(14).stores({
       packForms: '[languageCode+form], languageCode, form',
@@ -628,6 +596,190 @@ export class LinguaForgeDatabase extends Dexie {
 }
 
 export const db = new LinguaForgeDatabase();
+
+/**
+ * Opens LinguaForgeDB with an explicit timeout and blocked/versionchange awareness
+ * so callers never hang indefinitely on a blocked upgrade or stalled IndexedDB handle.
+ */
+export async function ensureDatabaseOpen(timeoutMs = DEFAULT_DB_OPEN_TIMEOUT_MS): Promise<void> {
+  if (db.isOpen()) {
+    clearDatabaseConflictState();
+    return;
+  }
+
+  if (currentDbConflict.blocked && (currentDbConflict.reason === 'blocked' || currentDbConflict.reason === 'versionchange')) {
+    // Allow explicit retry to attempt opening once, while still closing cleanly if blocked again
+    clearDatabaseConflictState();
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      unsubscribe();
+    };
+
+    const fail = (err: Error, reason = 'open-error') => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      recordLastDbError(err.message, reason);
+      reject(err);
+    };
+
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      clearDatabaseConflictState();
+      resolve();
+    };
+
+    const unsubscribe = subscribeDatabaseConflict((state) => {
+      if (state.blocked) {
+        fail(new Error(state.message || DB_BLOCKED_MESSAGE), state.reason || 'blocked');
+      }
+    });
+
+    timer = setTimeout(() => {
+      const msg =
+        currentDbConflict.message ||
+        `Timed out after ${Math.round(timeoutMs / 1000)} seconds waiting for the local database to open.`;
+      fail(new Error(msg), 'timeout');
+    }, timeoutMs);
+
+    try {
+      db.open()
+        .then(() => succeed())
+        .catch((err: any) => {
+          const message =
+            currentDbConflict.blocked && currentDbConflict.message
+              ? currentDbConflict.message
+              : err instanceof Error
+              ? err.message
+              : String(err || 'Failed to open local database.');
+          fail(new Error(message), 'open-error');
+        });
+    } catch (err: any) {
+      fail(
+        new Error(err instanceof Error ? err.message : String(err || 'Failed to open local database.')),
+        'open-error'
+      );
+    }
+  });
+}
+
+export interface DatabaseStatusReport {
+  isOpen: boolean;
+  dbName: string;
+  schemaVersion: number;
+  tableCounts: Record<string, number>;
+  totalRows: number;
+  lastError: LastDbErrorInfo | null;
+}
+
+export async function getDatabaseStatus(): Promise<DatabaseStatusReport> {
+  const tableNames = [
+    'documents',
+    'cards',
+    'reviewLogs',
+    'lookups',
+    'wordStatuses',
+    'jmdictEntries',
+    'frequencyEntries',
+    'kanjiEntries',
+    'packForms',
+    'imports',
+    'decks',
+    'flashcards',
+    'installedPacks',
+    'settings',
+    'eventLogs',
+  ] as const;
+
+  const tableCounts: Record<string, number> = {};
+  let totalRows = 0;
+
+  if (db.isOpen()) {
+    await Promise.all(
+      tableNames.map(async (name) => {
+        try {
+          const count = await (db.table(name) as Table<any, any>).count();
+          tableCounts[name] = count;
+          totalRows += count;
+        } catch {
+          tableCounts[name] = 0;
+        }
+      })
+    );
+  }
+
+  return {
+    isOpen: db.isOpen(),
+    dbName: db.name,
+    schemaVersion: db.verno || 16,
+    tableCounts,
+    totalRows,
+    lastError: getLastDbError(),
+  };
+}
+
+/**
+ * Explicitly deletes the local IndexedDB database when initiated by user confirmation.
+ */
+export async function resetLocalDatabase(): Promise<void> {
+  try {
+    if (db.isOpen()) {
+      db.close({ disableAutoOpen: true });
+    }
+  } catch {
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+
+  clearDatabaseConflictState();
+  clearLastDbError();
+
+  await new Promise<void>((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      resolve();
+      return;
+    }
+    const req = indexedDB.deleteDatabase('LinguaForgeDB');
+    const timeout = setTimeout(() => {
+      reject(
+        new Error(
+          'Timed out waiting to delete the local database. Close other LinguaForge tabs and retry.'
+        )
+      );
+    }, 15_000);
+
+    req.onsuccess = () => {
+      clearTimeout(timeout);
+      resolve();
+    };
+    req.onerror = () => {
+      clearTimeout(timeout);
+      reject(req.error || new Error('Failed to delete local IndexedDB database.'));
+    };
+    req.onblocked = () => {
+      clearTimeout(timeout);
+      reject(
+        new Error(
+          'Database deletion is blocked by another open tab. Close other LinguaForge tabs and try again.'
+        )
+      );
+    };
+  });
+}
 
 /**
  * Looks up the best (lowest) standalone frequency rank for any of the candidate terms
@@ -675,7 +827,15 @@ export async function hasImportedDictionary(languageCode = 'ja'): Promise<boolea
     const imports = await db.imports.where('languageCode').equals(languageCode).toArray();
     if (imports.some((imp) => imp.kind === 'dictionary' || imp.entryCount > 0)) return true;
     const entryCount = await db.jmdictEntries.where('languageCode').equals(languageCode).count();
-    return entryCount > 0;
+    if (entryCount > 0) return true;
+    // Fallback while background optimization is still backfilling legacy v2/v3 rows without languageCode
+    if (languageCode === 'ja') {
+      const meta = await db.dictionaryMeta.get('ja').catch(() => null);
+      if (meta && meta.entryCount > 0) return true;
+      const sampleRow = await db.jmdictEntries.limit(1).toArray();
+      if (sampleRow.some((r) => !r.languageCode || r.languageCode === 'ja')) return true;
+    }
+    return false;
   } catch {
     return false;
   }

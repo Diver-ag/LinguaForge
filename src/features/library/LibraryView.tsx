@@ -1,6 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { db, type DocumentItem } from '../../db/db';
+import {
+  db,
+  DB_BLOCKED_MESSAGE,
+  DEFAULT_DB_OPEN_TIMEOUT_MS,
+  ensureDatabaseOpen,
+  resetLocalDatabase,
+  subscribeDatabaseConflict,
+  type DocumentItem,
+} from '../../db/db';
+import { downloadEmergencyBackupFile } from '../../core/backup';
 import { useAppStore } from '../../store/useAppStore';
 import { getLanguagePack } from '../../packs/registry';
 import { STARTER_SAMPLE_DOCS } from '../../packs/starterData';
@@ -10,18 +19,18 @@ import {
   BookOpen,
   Plus,
   Upload,
-  FileText,
   Trash2,
   Search,
-  Sparkles,
-  CheckCircle,
-  FileCode,
   FolderOpen,
   Clock,
-  Layers,
   ArrowRight,
   Loader2,
+  AlertTriangle,
+  RefreshCw,
+  Download,
 } from 'lucide-react';
+
+const LIBRARY_LOAD_TIMEOUT_MS = DEFAULT_DB_OPEN_TIMEOUT_MS;
 
 const SAMPLE_DOCS: Omit<DocumentItem, 'id'>[] = [
   {
@@ -93,6 +102,19 @@ export const LibraryView: React.FC = () => {
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+
+  // Recovery actions state (on DB open failure/timeout)
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [showResetConfirmModal, setShowResetConfirmModal] = useState(false);
+  const [isResettingDb, setIsResettingDb] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   // Upload & Paste Modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -102,11 +124,34 @@ export const LibraryView: React.FC = () => {
   const [isProcessingFile, setIsProcessingFile] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
-  // Load documents
-  const loadDocuments = async () => {
+  useEffect(() => {
+    if (!isLoading) return;
+    setElapsedSeconds(0);
+    const interval = setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [isLoading]);
+
+  // Load documents with a 60-second timeout and real error reporting
+  const loadDocuments = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setIsLoading(true);
-    try {
-      let docs = await db.documents.where('languageId').equals(activeLanguageId).reverse().toArray();
+    setElapsedSeconds(0);
+    setLoadError(null);
+    setBackupFeedback(null);
+
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const loadWork = (async () => {
+      await ensureDatabaseOpen(LIBRARY_LOAD_TIMEOUT_MS);
+
+      let docs = await db.documents
+        .where('languageId')
+        .equals(activeLanguageId)
+        .reverse()
+        .toArray();
+
       // Seed built-in sample documents once per language when empty
       if (docs.length === 0) {
         const seedFlagKey = `seededSampleDocs_${activeLanguageId}`;
@@ -135,20 +180,60 @@ export const LibraryView: React.FC = () => {
               await db.settings.put({ key: seedFlagKey, value: true });
             }
           }
-          docs = await db.documents.where('languageId').equals(activeLanguageId).reverse().toArray();
+          docs = await db.documents
+            .where('languageId')
+            .equals(activeLanguageId)
+            .reverse()
+            .toArray();
         }
       }
+      return docs;
+    })();
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        reject(
+          new Error(
+            'Timed out after 60 seconds while opening the local database. Close other tabs or retry.'
+          )
+        );
+      }, LIBRARY_LOAD_TIMEOUT_MS);
+    });
+
+    try {
+      const docs = await Promise.race([loadWork, timeoutPromise]);
+      if (seq !== loadSeqRef.current) return;
       setDocuments(docs);
+      setLoadError(null);
       setIsLoading(false);
-    } catch (err) {
+    } catch (err: any) {
+      if (seq !== loadSeqRef.current) return;
       console.error('Failed to load documents:', err);
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : String(err || 'Failed to load the local library database.');
+      setLoadError(message);
       setIsLoading(false);
+    } finally {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+      }
     }
-  };
+  }, [activeLanguageId]);
 
   useEffect(() => {
     loadDocuments();
-  }, [activeLanguageId]);
+  }, [loadDocuments]);
+
+  useEffect(() => {
+    return subscribeDatabaseConflict((state) => {
+      if (state.blocked) {
+        setLoadError(state.message || DB_BLOCKED_MESSAGE);
+        setIsLoading(false);
+      }
+    });
+  }, []);
 
   const handleOpenDoc = (doc: DocumentItem) => {
     setActiveDocument(doc);
@@ -282,9 +367,102 @@ export const LibraryView: React.FC = () => {
 
         {/* Documents Grid */}
         {isLoading ? (
-          <div className="py-20 flex flex-col items-center justify-center space-y-3">
+          <div className="py-20 flex flex-col items-center justify-center space-y-3 text-center px-4">
             <Loader2 className="w-8 h-8 text-indigo-600 animate-spin" />
-            <p className="text-xs text-[var(--text-muted)] font-medium">Loading local library...</p>
+            <p className="text-sm text-[var(--text)] font-semibold">
+              Updating your database… this can take a minute. Don't close this tab.
+            </p>
+            <p className="text-xs text-[var(--text-muted)] font-mono tabular-nums">
+              Elapsed: {elapsedSeconds}s
+            </p>
+          </div>
+        ) : loadError ? (
+          <div
+            role="alert"
+            className="py-12 px-6 text-center space-y-5 rounded-3xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20"
+          >
+            <div className="p-3.5 bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-300 rounded-2xl w-fit mx-auto">
+              <AlertTriangle className="w-7 h-7" />
+            </div>
+            <div className="space-y-1.5 max-w-md mx-auto">
+              <h3 className="font-bold text-base text-[var(--text)]">
+                Unable to open local library
+              </h3>
+              <p className="text-xs text-rose-700 dark:text-rose-300 font-mono break-words">
+                {loadError}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => loadDocuments()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-sm transition active:scale-95"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Retry
+              </button>
+              {loadError === DB_BLOCKED_MESSAGE && (
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-muted)] text-[var(--text)] text-xs font-bold rounded-xl transition"
+                >
+                  Reload
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isExportingBackup}
+                onClick={async () => {
+                  setIsExportingBackup(true);
+                  setBackupFeedback(null);
+                  try {
+                    const res = await downloadEmergencyBackupFile();
+                    setBackupFeedback({
+                      type: 'success',
+                      text: `Backup exported: ${res.counts.cards} cards, ${res.counts.reviewLogs} review logs, ${res.counts.lookups} history items, ${res.counts.documents} texts, and ${res.counts.wordStatuses} word statuses.`,
+                    });
+                  } catch (err: any) {
+                    setBackupFeedback({
+                      type: 'error',
+                      text: err?.message || 'Unable to read local database for backup.',
+                    });
+                  } finally {
+                    setIsExportingBackup(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-muted)] disabled:opacity-50 text-[var(--text)] text-xs font-bold rounded-xl transition"
+              >
+                {isExportingBackup ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                Export backup (if readable)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setResetError(null);
+                  setShowResetConfirmModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 border border-rose-300 dark:border-rose-800 bg-rose-600/10 hover:bg-rose-600/20 text-rose-700 dark:text-rose-300 text-xs font-bold rounded-xl transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Reset local database
+              </button>
+            </div>
+            {backupFeedback && (
+              <p
+                className={`text-xs max-w-lg mx-auto font-medium ${
+                  backupFeedback.type === 'success'
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {backupFeedback.text}
+              </p>
+            )}
           </div>
         ) : filteredDocs.length === 0 ? (
           <div className="py-16 text-center space-y-4 rounded-3xl border border-dashed border-[var(--border)] p-8">
@@ -495,6 +673,61 @@ export const LibraryView: React.FC = () => {
                 )}
               </div>
             )}
+          </div>
+        </div>
+      )}
+      {/* Reset Local Database Confirmation Modal */}
+      {showResetConfirmModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-db-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-md bg-[var(--surface)] border border-[var(--border)] rounded-2xl shadow-2xl p-6 space-y-4">
+            <div className="flex items-center gap-2.5 text-rose-600 dark:text-rose-400">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 id="reset-db-title" className="font-bold text-base text-[var(--text)]">
+                Reset local database?
+              </h3>
+            </div>
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              This permanently deletes ALL data stored in this browser for this app: cards, history, texts and installed language packs. Export a backup first if you can.
+            </p>
+            {resetError && (
+              <p className="text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl p-2.5">
+                {resetError}
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isResettingDb}
+                onClick={() => setShowResetConfirmModal(false)}
+                className="px-4 py-2 text-xs font-semibold rounded-xl border border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--surface-muted)] transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isResettingDb}
+                onClick={async () => {
+                  setIsResettingDb(true);
+                  setResetError(null);
+                  try {
+                    await resetLocalDatabase();
+                    window.location.reload();
+                  } catch (err: any) {
+                    setResetError(err?.message || 'Failed to delete local database.');
+                    setIsResettingDb(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white transition"
+              >
+                {isResettingDb && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Delete everything and reload</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

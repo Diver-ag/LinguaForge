@@ -1768,7 +1768,7 @@ async function findExactDbEntries(langId: string, terms: string[]): Promise<Jmdi
     const raw = await db.jmdictEntries
       .where('forms')
       .anyOf(uniq)
-      .filter((r) => r.languageCode === langId && !r.kinds?.includes('sentences'))
+      .filter((r) => (r.languageCode || 'ja') === langId && !r.kinds?.includes('sentences'))
       .toArray();
     const targetNormSet = new Set(
       terms.map((u) => normalizeLookupKey(u, langId)).filter(Boolean)
@@ -1789,7 +1789,7 @@ async function findDbExamplesForTerms(langId: string, terms: string[]): Promise<
     const rows = await db.jmdictEntries
       .where('forms')
       .anyOf(uniq)
-      .filter((r) => r.languageCode === langId && Boolean(r.kinds?.includes('sentences')))
+      .filter((r) => (r.languageCode || 'ja') === langId && Boolean(r.kinds?.includes('sentences')))
       .limit(12)
       .toArray();
     const seen = new Set<string>();

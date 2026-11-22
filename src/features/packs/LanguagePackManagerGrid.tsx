@@ -305,21 +305,26 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
             setHostedFromCache(hostedRes.fromCache);
             setHostedManifestError(hostedRes.error || null);
             await refreshHostedStatuses(hostedRes.manifest);
+            if (hostedRes.manifest && !hostedRes.fromCache) {
+              onPacksChanged?.();
+            }
           }
         } else if (hostedManifest) {
           await refreshHostedStatuses(hostedManifest);
         }
 
         await refreshStorageEstimate();
+      } catch (err) {
+        console.warn('Failed to load language pack states:', err);
       } finally {
         setIsLoading(false);
       }
     },
-    [developerMode, hostedManifest, refreshHostedStatuses, refreshStorageEstimate]
+    [developerMode, hostedManifest, onPacksChanged, refreshHostedStatuses, refreshStorageEstimate]
   );
 
   useEffect(() => {
-    loadPackStates(true);
+    loadPackStates(!compact);
     return () => {
       Object.values(abortControllersRef.current).forEach((ctrl) => ctrl.abort());
       Object.values(hostedAbortRef.current).forEach((ctrl) => ctrl.abort());

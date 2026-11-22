@@ -321,6 +321,8 @@ async function saveCachedHostedManifest(entry: CachedHostedManifestEntry): Promi
   }
 }
 
+export const MANIFEST_FETCH_TIMEOUT_MS = 10_000;
+
 export async function fetchHostedCatalogManifest(options?: {
   manifestUrl?: string;
   signal?: AbortSignal;
@@ -351,9 +353,25 @@ export async function fetchHostedCatalogManifest(options?: {
     };
   }
 
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, MANIFEST_FETCH_TIMEOUT_MS);
+
+  const onExternalAbort = () => timeoutController.abort();
+  if (options?.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(timeoutId);
+      throw new DOMException('Request aborted', 'AbortError');
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
   try {
     const res = await fetch(targetUrl, {
-      signal: options?.signal,
+      signal: timeoutController.signal,
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     });
@@ -388,13 +406,18 @@ export async function fetchHostedCatalogManifest(options?: {
       fromCache: false,
     };
   } catch (err) {
-    if (isAbortError(err)) throw err;
+    if (isAbortError(err) && !timedOut) throw err;
     return {
       manifest: cached?.manifest || null,
       manifestUrl: targetUrl,
       fromCache: Boolean(cached),
       error: FRIENDLY_SERVER_ERROR,
     };
+  } finally {
+    clearTimeout(timeoutId);
+    if (options?.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
