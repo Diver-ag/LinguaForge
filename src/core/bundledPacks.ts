@@ -2,11 +2,13 @@ import {
   db,
   deleteImportInBatches,
   type CustomPackAssetItem,
+  type FrequencyEntryItem,
   type ImportKind,
   type ImportRecord,
   type JmdictEntryItem,
   type KanjiEntryItem,
 } from '../db/db';
+import { normalizeExactSpelling, normalizeLookupKey } from './textNormalize';
 import { ensureDefaultDeck } from '../db/cards';
 import { getAllLanguagePacks, getLanguagePack } from '../packs/registry';
 import { deriveBandFromRank } from '../packs/japanese/jmdictFrequency';
@@ -243,138 +245,6 @@ export const DEFAULT_BUNDLED_PACKS: readonly BundledPackDefinition[] = Object.fr
     fileFormat: 'csv',
     origin: 'default',
   },
-  {
-    id: 'default-es-core-dict',
-    languageId: 'es',
-    category: 'core-dict',
-    title: 'Spanish Core Dictionary (v2.1)',
-    description: 'Spanish-English dictionary & verb inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('es'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-es-examples',
-    languageId: 'es',
-    category: 'examples',
-    title: 'Spanish Example Sentences',
-    description: 'Contextual Spanish-English example sentence pairs.',
-    sourceType: 'public-file',
-    url: '/packs/es-examples.csv',
-    fileFormat: 'csv',
-    origin: 'default',
-  },
-  {
-    id: 'default-de-core-dict',
-    languageId: 'de',
-    category: 'core-dict',
-    title: 'German Core Dictionary (v2.1)',
-    description: 'German-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('de'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-de-examples',
-    languageId: 'de',
-    category: 'examples',
-    title: 'German Example Sentences',
-    description: 'Contextual German-English example sentence pairs.',
-    sourceType: 'public-file',
-    url: '/packs/de-examples.csv',
-    fileFormat: 'csv',
-    origin: 'default',
-  },
-  {
-    id: 'default-fr-core-dict',
-    languageId: 'fr',
-    category: 'core-dict',
-    title: 'French Core Dictionary (v2.1)',
-    description: 'French-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('fr'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-fr-examples',
-    languageId: 'fr',
-    category: 'examples',
-    title: 'French Example Sentences',
-    description: 'Contextual French-English example sentence pairs.',
-    sourceType: 'public-file',
-    url: '/packs/fr-examples.csv',
-    fileFormat: 'csv',
-    origin: 'default',
-  },
-  {
-    id: 'default-it-core-dict',
-    languageId: 'it',
-    category: 'core-dict',
-    title: 'Italian Core Dictionary (v2.1)',
-    description: 'Italian-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('it'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-pt-core-dict',
-    languageId: 'pt',
-    category: 'core-dict',
-    title: 'Portuguese Core Dictionary (v2.1)',
-    description: 'Portuguese-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('pt'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-tr-core-dict',
-    languageId: 'tr',
-    category: 'core-dict',
-    title: 'Turkish Core Dictionary (v2.1)',
-    description: 'Turkish-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('tr'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-nl-core-dict',
-    languageId: 'nl',
-    category: 'core-dict',
-    title: 'Dutch Core Dictionary (v2.1)',
-    description: 'Dutch-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('nl'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-ko-core-dict',
-    languageId: 'ko',
-    category: 'core-dict',
-    title: 'Korean Core Dictionary (v2.1)',
-    description: 'Korean-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('ko'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-zh-core-dict',
-    languageId: 'zh',
-    category: 'core-dict',
-    title: 'Mandarin Core Dictionary (v2.1)',
-    description: 'Mandarin CC-CEDICT dictionary & tone-marked Pinyin.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('zh'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
 ]);
 
 function normalizePackUrlForCompare(rawUrl?: string): string {
@@ -493,7 +363,16 @@ function getViteGlobbedPackUrls(): Record<string, string> {
       import: 'default',
       eager: true,
     }) as Record<string, string>;
-    return globbed && typeof globbed === 'object' ? globbed : {};
+    if (!globbed || typeof globbed !== 'object') return {};
+    // Only auto-discover Japanese packs from public/packs/; non-Japanese languages use the hosted catalog.
+    const filtered: Record<string, string> = {};
+    for (const [k, v] of Object.entries(globbed)) {
+      const base = k.split('/').pop()?.toLowerCase() || '';
+      if (base.startsWith('ja-') || base.startsWith('ja_') || k.toLowerCase().includes('/packs/ja/')) {
+        filtered[k] = v;
+      }
+    }
+    return filtered;
   } catch {
     return {};
   }
@@ -1916,70 +1795,123 @@ async function importFrequencyBundle(
 
   await deleteImportInBatches(importId).catch(() => {});
 
+  const now = Date.now();
+
+  // Deduplicate frequency rows by normalized lookup key (keeping lowest rank)
+  const dedupedByNorm = new Map<string, { word: string; norm: string; rank: number; form?: string }>();
+  for (const item of parsed.rows) {
+    throwIfAborted(signal);
+    const wordExact = normalizeExactSpelling(item.word);
+    const norm = normalizeLookupKey(wordExact, pack.languageId);
+    if (!norm || !Number.isFinite(item.rank) || item.rank <= 0) continue;
+    const existing = dedupedByNorm.get(norm);
+    if (!existing || item.rank < existing.rank) {
+      dedupedByNorm.set(norm, {
+        word: existing?.word || wordExact,
+        norm,
+        rank: item.rank,
+        form: item.form || existing?.form,
+      });
+    }
+  }
+
+  const dedupedRows = Array.from(dedupedByNorm.values());
+  const FREQ_CHUNK_SIZE = 2000;
+  for (let i = 0; i < dedupedRows.length; i += FREQ_CHUNK_SIZE) {
+    throwIfAborted(signal);
+    const slice = dedupedRows.slice(i, i + FREQ_CHUNK_SIZE);
+    const ids = slice.map((r) => `${pack.languageId}:${r.norm}`);
+    const existingRows = await db.frequencyEntries.bulkGet(ids);
+    const toPut: FrequencyEntryItem[] = [];
+
+    for (let j = 0; j < slice.length; j++) {
+      const row = slice[j];
+      const prev = existingRows[j];
+      const nextRanksByImport = { ...(prev?.ranksByImport || {}), [importId]: row.rank };
+      const minRank = Math.min(...Object.values(nextRanksByImport).filter((v) => Number.isFinite(v) && v > 0));
+      toPut.push({
+        id: `${pack.languageId}:${row.norm}`,
+        languageCode: pack.languageId,
+        word: prev?.word || row.word,
+        normalizedWord: row.norm,
+        rank: Number.isFinite(minRank) ? minRank : row.rank,
+        importIds: Array.from(new Set([...(prev?.importIds || []), importId])),
+        ranksByImport: nextRanksByImport,
+        updatedAt: now,
+      });
+    }
+
+    if (toPut.length > 0) {
+      await db.frequencyEntries.bulkPut(toPut);
+    }
+  }
+
+  // Also overlay matching dictionary entries when a dictionary is already installed
   const langEntries = await db.jmdictEntries
     .where('languageCode')
     .equals(pack.languageId)
     .filter((r) => !r.kinds?.includes('sentences'))
     .toArray();
 
-  const entriesByForm = new Map<string, JmdictEntryItem[]>();
-  for (const entry of langEntries) {
-    for (const f of entry.forms || []) {
-      const key = f.toLowerCase();
-      const list = entriesByForm.get(key) || [];
-      list.push(entry);
-      entriesByForm.set(key, list);
-    }
-  }
-
-  const updatedEntries = new Map<string, JmdictEntryItem>();
-  for (const item of parsed.rows) {
-    throwIfAborted(signal);
-    const matches =
-      entriesByForm.get(item.word.toLowerCase()) ||
-      entriesByForm.get(item.word) ||
-      (item.form ? entriesByForm.get(item.form.toLowerCase()) || entriesByForm.get(item.form) : undefined) ||
-      [];
-    if (matches.length === 0) continue;
-
-    const band = deriveBandFromRank(item.rank);
-    const levelGuess = mapFrequencyRankToLevel(pack.languageId, item.rank);
-
-    for (const entry of matches) {
-      entry.importIds = Array.from(new Set([...(entry.importIds || []), importId]));
-      entry.kinds = Array.from(new Set([...(entry.kinds || []), 'frequency']));
-      entry.overlayData = entry.overlayData || {};
-      entry.overlayData[importId] = { frequencyRank: item.rank };
-      entry.frequencyRank = item.rank;
-      entry.frequencyBand = band;
-      if (!entry.jlptLevel && levelGuess) {
-        entry.jlptLevel = levelGuess;
+  if (langEntries.length > 0) {
+    const entriesByForm = new Map<string, JmdictEntryItem[]>();
+    for (const entry of langEntries) {
+      for (const f of entry.forms || []) {
+        const key = normalizeLookupKey(f, pack.languageId);
+        if (!key) continue;
+        const list = entriesByForm.get(key) || [];
+        list.push(entry);
+        entriesByForm.set(key, list);
       }
-      entry.priorityScore = Math.max(
-        entry.priorityScore || 0,
-        Math.max(10, 10000 - Math.min(9990, item.rank))
-      );
-      updatedEntries.set(entry.id, entry);
+    }
+
+    const updatedEntries = new Map<string, JmdictEntryItem>();
+    for (const item of dedupedRows) {
+      throwIfAborted(signal);
+      const matches =
+        entriesByForm.get(item.norm) ||
+        (item.form ? entriesByForm.get(normalizeLookupKey(item.form, pack.languageId)) : undefined) ||
+        [];
+      if (matches.length === 0) continue;
+
+      const band = deriveBandFromRank(item.rank);
+      const levelGuess = mapFrequencyRankToLevel(pack.languageId, item.rank);
+
+      for (const entry of matches) {
+        entry.importIds = Array.from(new Set([...(entry.importIds || []), importId]));
+        entry.kinds = Array.from(new Set([...(entry.kinds || []), 'frequency']));
+        entry.overlayData = entry.overlayData || {};
+        entry.overlayData[importId] = { frequencyRank: item.rank };
+        entry.frequencyRank = item.rank;
+        entry.frequencyBand = band;
+        if (!entry.jlptLevel && levelGuess) {
+          entry.jlptLevel = levelGuess;
+        }
+        entry.priorityScore = Math.max(
+          entry.priorityScore || 0,
+          Math.max(10, 10000 - Math.min(9990, item.rank))
+        );
+        updatedEntries.set(entry.id, entry);
+      }
+    }
+
+    const toSave = Array.from(updatedEntries.values());
+    const BATCH_SIZE = 1500;
+    for (let i = 0; i < toSave.length; i += BATCH_SIZE) {
+      throwIfAborted(signal);
+      await db.jmdictEntries.bulkPut(toSave.slice(i, i + BATCH_SIZE));
     }
   }
 
-  const toSave = Array.from(updatedEntries.values());
-  const BATCH_SIZE = 1500;
-  for (let i = 0; i < toSave.length; i += BATCH_SIZE) {
-    throwIfAborted(signal);
-    await db.jmdictEntries.bulkPut(toSave.slice(i, i + BATCH_SIZE));
-  }
-
-  const now = Date.now();
   await db.imports.put({
     importId,
     languageCode: pack.languageId,
     kind: 'frequency',
     fileName,
     fileSize: detected.sizeBytes,
-    fingerprint: `${importId}-${parsed.rows.length}-${detected.sizeBytes}`,
+    fingerprint: `${importId}-${dedupedRows.length}-${detected.sizeBytes}`,
     date: now,
-    entryCount: parsed.rows.length,
+    entryCount: dedupedRows.length,
     version: pack.version || '1.0.0',
     description: pack.title,
   });
@@ -1990,13 +1922,13 @@ async function importFrequencyBundle(
     category: pack.category,
     importId,
     installedAt: now,
-    entryCount: parsed.rows.length,
+    entryCount: dedupedRows.length,
     version: pack.version || '1.0.0',
     status: 'installed',
     warning: detected.mismatchWarning,
   });
 
-  return parsed.rows.length;
+  return dedupedRows.length;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { packSupportsRuby, type DictionaryEntry, type LanguagePack, type Token, type KanjiDetail } from '../../core/languagePack';
-import { type CardType, type ClozeData, type WordStatusType } from '../../db/db';
+import { lookupFrequencyRank, type CardType, type ClozeData, type WordStatusType } from '../../db/db';
 import {
   addCardsForWord,
   findDuplicateCard,
@@ -23,7 +23,7 @@ import {
   Pin,
 } from 'lucide-react';
 import { FuriganaText } from '../../ui/FuriganaText';
-import { deriveFrequencyInfo } from '../../packs/japanese/jmdictFrequency';
+import { deriveBandFromRank, deriveFrequencyInfo } from '../../packs/japanese/jmdictFrequency';
 import { getKanjiDetailsForWord, getHardestKanjiLevel, hasInstalledKanjiData } from '../../packs/japanese/kanjiLookup';
 import { isSpeechSynthesisSupported, speakWithReliability } from '../../core/speech';
 import { getStudySettings } from '../../core/studySettings';
@@ -94,7 +94,19 @@ const POS_EXPANSION_MAP: Record<string, string> = {
 
 function formatPartOfSpeech(rawPos?: string): string {
   if (!rawPos) return '';
-  const parts = rawPos.split(/[,/、\s()]+/).map((p) => p.trim()).filter(Boolean);
+  const parts = rawPos
+    .split(/[,/;、()]+/)
+    .flatMap((chunk) => {
+      const trimmed = chunk.trim();
+      if (!trimmed) return [];
+      // Split MeCab/Japanese tag chains on whitespace while preserving multi-word English POS like "proper noun"
+      if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(trimmed)) {
+        return trimmed.split(/\s+/);
+      }
+      return [trimmed];
+    })
+    .map((p) => p.trim())
+    .filter(Boolean);
   if (parts.length === 0) return '';
   const formatted = parts
     .filter((p) => p !== '*')
@@ -152,6 +164,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   const [kanjiDetails, setKanjiDetails] = useState<KanjiDetail[]>([]);
   const [hasInstalledKanji, setHasInstalledKanji] = useState<boolean>(true);
   const [selectedKanjiChar, setSelectedKanjiChar] = useState<string | null>(null);
+  const [standaloneFreqRank, setStandaloneFreqRank] = useState<number | undefined>(undefined);
 
   const grouped = entry?.groupedResults;
   const hasMultipleSources = useMemo(() => {
@@ -253,16 +266,60 @@ export const WordPopup: React.FC<WordPopupProps> = ({
     '';
   const pos = isProtectedGrammar ? '' : formatPartOfSpeech(rawPos);
   const level = activeEntryData?.level || entry?.level || token.level;
-  const frequency = activeEntryData?.frequencyRank || entry?.frequencyRank || token.frequencyRank;
+  // Fallback lookup in standalone frequencyEntries table when dictionary entry has no embedded rank
+  useEffect(() => {
+    const directRank =
+      activeEntryData?.frequencyRank || entry?.frequencyRank || token.frequencyRank;
+    if (directRank && directRank > 0) {
+      setStandaloneFreqRank(undefined);
+      return;
+    }
+    let cancelled = false;
+    const terms = Array.from(
+      new Set([token.surface, lemma, token.baseForm].filter(Boolean) as string[])
+    );
+    lookupFrequencyRank(pack.id, terms)
+      .then((row) => {
+        if (!cancelled) {
+          setStandaloneFreqRank(row && row.rank > 0 ? row.rank : undefined);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setStandaloneFreqRank(undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    pack.id,
+    token.surface,
+    token.baseForm,
+    lemma,
+    activeEntryData?.frequencyRank,
+    entry?.frequencyRank,
+    token.frequencyRank,
+  ]);
+
+  const frequency =
+    activeEntryData?.frequencyRank || entry?.frequencyRank || token.frequencyRank || standaloneFreqRank;
   const priorityTags = activeEntryData?.priorityTags || entry?.priorityTags || [];
   const priorityBadge = activeEntryData?.priorityBadge || entry?.priorityBadge;
 
+  const hasFrequencyData = Boolean(
+    (typeof frequency === 'number' && frequency > 0) || priorityTags.length > 0
+  );
   const freqInfo = useMemo(() => {
     return deriveFrequencyInfo(priorityTags, frequency);
   }, [priorityTags, frequency]);
 
-  const effectiveFrequencyBand = activeEntryData?.frequencyBand || entry?.frequencyBand || freqInfo.frequencyBand;
-  const effectivePriorityBadge = priorityBadge || freqInfo.priorityBadge;
+  const effectiveFrequencyBand = hasFrequencyData
+    ? typeof frequency === 'number' && frequency > 0
+      ? deriveBandFromRank(frequency)
+      : activeEntryData?.frequencyBand || entry?.frequencyBand || freqInfo.frequencyBand
+    : undefined;
+  const effectivePriorityBadge = hasFrequencyData
+    ? priorityBadge || (freqInfo.priorityBadge !== 'Uncommon' ? freqInfo.priorityBadge : undefined)
+    : undefined;
   const kanjiList = entry?.kanjiBreakdown || [];
   const examples = entry?.examples || [];
   const isSampleFallback = activeEntryData?.isSampleFallback ?? entry?.isSampleFallback ?? true;
@@ -653,30 +710,36 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                 </span>
               )}
 
-              {/* Frequency Band Badge */}
-              {effectiveFrequencyBand && (
-                <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-purple-100 text-purple-800 dark:bg-purple-950/90 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
-                  {effectiveFrequencyBand}
-                </span>
-              )}
+              {/* Frequency Band & Rank or "No frequency data" */}
+              {hasFrequencyData ? (
+                <>
+                  {effectiveFrequencyBand && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-purple-100 text-purple-800 dark:bg-purple-950/90 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                      {effectiveFrequencyBand}
+                    </span>
+                  )}
 
-              {/* Priority Badge: "Common (news1, nf08)" or "Uncommon" (hide if duplicate of frequency band) */}
-              {effectivePriorityBadge && effectivePriorityBadge !== effectiveFrequencyBand && (
-                <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${
-                    effectivePriorityBadge.startsWith('Common')
-                      ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800 font-semibold'
-                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800/80 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {effectivePriorityBadge}
-                </span>
-              )}
+                  {effectivePriorityBadge && effectivePriorityBadge !== effectiveFrequencyBand && (
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${
+                        effectivePriorityBadge.startsWith('Common')
+                          ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800 font-semibold'
+                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800/80 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {effectivePriorityBadge}
+                    </span>
+                  )}
 
-              {/* Exact Frequency Rank if available */}
-              {frequency && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 font-mono">
-                  #{frequency.toLocaleString()}
+                  {typeof frequency === 'number' && frequency > 0 && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 font-mono">
+                      #{frequency.toLocaleString()}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
+                  No frequency data
                 </span>
               )}
             </div>
@@ -879,7 +942,11 @@ export const WordPopup: React.FC<WordPopupProps> = ({
         {/* Part of speech & Conjugation / Grammar Explanation sub-header */}
         {(pos || grammarInfo.isInflected || Boolean(grammarInfo.meaning) || token.conjugatedForm || (!isPinned && activeEntryData?.formOf && activeEntryData.formOf.length > 0)) && (
           <div className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-medium flex items-center gap-2 flex-wrap">
-            {pos && <span>{pos}</span>}
+            {pos && (
+              <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-semibold text-[11px]">
+                {pos}
+              </span>
+            )}
             {isPinned && (grammarInfo.isInflected || Boolean(grammarInfo.meaning) || token.conjugatedForm) && (
               <span className="text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800/60 px-2 py-0.5 rounded text-[11px] font-semibold">
                 {!grammarInfo.isInflected && grammarInfo.meaning

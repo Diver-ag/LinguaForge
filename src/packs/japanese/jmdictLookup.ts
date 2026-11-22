@@ -1,8 +1,9 @@
-import { db, hasImportedDictionary, type JmdictEntryItem, type ImportKind } from '../../db/db';
+import { db, hasImportedDictionary, lookupFrequencyRank, type JmdictEntryItem, type ImportKind } from '../../db/db';
 import type { DictionaryEntry } from '../../core/languagePack';
 import { JAPANESE_DICTIONARY_SAMPLE } from './dictionaryData';
 import { JAPANESE_KANJI_DATABASE } from './kanjiData';
-import { deriveFrequencyInfo } from './jmdictFrequency';
+import { deriveBandFromRank, deriveFrequencyInfo } from './jmdictFrequency';
+import { collectNormalizedForms } from '../../core/textNormalize';
 import {
   deinflectJapanese,
   explainJapaneseInflection,
@@ -76,6 +77,9 @@ function mapJmdictItemToEntry(
   );
 
   const explained = isConjugated ? prelimExplained : undefined;
+  const hasFreq = Boolean(
+    (item.frequencyRank && item.frequencyRank > 0) || (item.priorityTags && item.priorityTags.length > 0)
+  );
 
   return {
     id: `jmdict-${item.id}`,
@@ -83,9 +87,9 @@ function mapJmdictItemToEntry(
     readings,
     meanings,
     partsOfSpeech: partsOfSpeech.length > 0 ? partsOfSpeech : [kind === 'names' ? 'Name' : 'Word'],
-    frequencyBand: item.frequencyBand || freqInfo.frequencyBand,
+    frequencyBand: hasFreq ? item.frequencyBand || freqInfo.frequencyBand : undefined,
     frequencyRank: item.frequencyRank || freqInfo.frequencyRank,
-    priorityBadge: freqInfo.priorityBadge,
+    priorityBadge: hasFreq ? freqInfo.priorityBadge : undefined,
     level: item.jlptLevel,
     priorityTags: item.priorityTags,
     isSampleFallback: false,
@@ -97,6 +101,39 @@ function mapJmdictItemToEntry(
     grammarMeaning: explained?.grammarMeaning,
     grammarSteps: explained?.grammarSteps?.length ? explained.grammarSteps : undefined,
   };
+}
+
+async function attachStandaloneFrequencyToJa(
+  languageCode: string,
+  terms: string[],
+  primary: DictionaryEntry | null,
+  allEntries: DictionaryEntry[]
+): Promise<void> {
+  if (!primary && allEntries.length === 0) return;
+  try {
+    const queryTerms = Array.from(
+      new Set([
+        ...terms,
+        ...(primary ? [primary.word, ...(primary.readings || [])] : []),
+      ].filter(Boolean))
+    );
+    const freqRow = await lookupFrequencyRank(languageCode, queryTerms);
+    if (!freqRow || !freqRow.rank || freqRow.rank <= 0) return;
+
+    const apply = (entry: DictionaryEntry) => {
+      if (!entry.frequencyRank || freqRow.rank < entry.frequencyRank) {
+        entry.frequencyRank = freqRow.rank;
+        entry.frequencyBand = deriveBandFromRank(freqRow.rank);
+      } else if (!entry.frequencyBand && entry.frequencyRank > 0) {
+        entry.frequencyBand = deriveBandFromRank(entry.frequencyRank);
+      }
+    };
+
+    if (primary) apply(primary);
+    for (const entry of allEntries) apply(entry);
+  } catch {
+    // Ignore DB errors in non-DB test contexts
+  }
 }
 
 export function lookupSampleDictionary(
@@ -264,6 +301,12 @@ export async function lookupJmdict(
     }
 
     const words = sampleEntry ? [sampleEntry] : [];
+    await attachStandaloneFrequencyToJa(
+      languageCode,
+      [cleanSurface, ...(cleanLemma ? [cleanLemma] : [])],
+      sampleEntry,
+      words
+    );
     return {
       primaryEntry: sampleEntry,
       allEntries: words,
@@ -280,9 +323,10 @@ export async function lookupJmdict(
   // Map to store matched entries keyed by entry id
   const matchesMap = new Map<string, { item: JmdictEntryItem; matchTier: number }>();
 
-  // 1. Exact surface search
+  // 1. Exact & normalized surface search
   if (cleanSurface) {
-    const surfaceMatches = await db.jmdictEntries.where('forms').equals(cleanSurface).toArray();
+    const surfaceForms = collectNormalizedForms([cleanSurface], languageCode);
+    const surfaceMatches = await db.jmdictEntries.where('forms').anyOf(surfaceForms).toArray();
     for (const item of surfaceMatches) {
       if (!item.languageCode || item.languageCode === languageCode) {
         matchesMap.set(item.id, { item, matchTier: 1 });
@@ -352,6 +396,12 @@ export async function lookupJmdict(
   if (matchesMap.size === 0) {
     const sampleEntry = lookupSampleDictionary(cleanSurface, cleanLemma);
     const words = sampleEntry ? [sampleEntry] : [];
+    await attachStandaloneFrequencyToJa(
+      languageCode,
+      [cleanSurface, ...(cleanLemma ? [cleanLemma] : [])],
+      sampleEntry,
+      words
+    );
     return {
       primaryEntry: sampleEntry,
       allEntries: words,
@@ -444,6 +494,13 @@ export async function lookupJmdict(
     primary.allEntries = allEntries;
     primary.groupedResults = groupedResults;
   }
+
+  await attachStandaloneFrequencyToJa(
+    languageCode,
+    [cleanSurface, ...(cleanLemma ? [cleanLemma] : []), ...(cleanReading ? [cleanReading] : [])],
+    primary,
+    allEntries
+  );
 
   return {
     primaryEntry: primary,

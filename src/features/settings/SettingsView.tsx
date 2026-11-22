@@ -4,6 +4,7 @@ import { db, type DeckItem } from '../../db/db';
 import { ensureDefaultDeck } from '../../db/cards';
 import {
   DEFAULT_DEVELOPER_SETTINGS,
+  DEFAULT_HOSTED_MANIFEST_URL,
   DEFAULT_STUDY_SETTINGS,
   getDeveloperSettings,
   getEffectiveDeckLimits,
@@ -123,6 +124,8 @@ export const SettingsView: React.FC = () => {
   }>({ hasDemoData: false, logCount: 0, cardCount: 0, days: 0 });
   const [isGeneratingDemo, setIsGeneratingDemo] = useState(false);
   const [demoMessage, setDemoMessage] = useState<string | null>(null);
+  const [manifestUrlInput, setManifestUrlInput] = useState<string>(DEFAULT_HOSTED_MANIFEST_URL);
+  const [manifestSavedToast, setManifestSavedToast] = useState<string | null>(null);
 
   const [apiKey, setApiKey] = useState('');
   const [isSavingKey, setIsSavingKey] = useState(false);
@@ -202,6 +205,7 @@ export const SettingsView: React.FC = () => {
         getDemoDataStatus(),
       ]);
       setDevSettings(loadedDev);
+      setManifestUrlInput(loadedDev.hostedManifestUrl || DEFAULT_HOSTED_MANIFEST_URL);
       setDemoStatus(loadedDemoStatus);
 
       loadDiagnostics();
@@ -332,6 +336,27 @@ export const SettingsView: React.FC = () => {
   const handleUpdateDeveloperSettings = async (patch: Partial<DeveloperSettings>) => {
     const next = await saveDeveloperSettings(patch);
     setDevSettings(next);
+    setManifestUrlInput(next.hostedManifestUrl);
+  };
+
+  const handleSaveHostedManifestUrl = async () => {
+    const next = await saveDeveloperSettings({
+      hostedManifestUrl: manifestUrlInput.trim() || DEFAULT_HOSTED_MANIFEST_URL,
+    });
+    setDevSettings(next);
+    setManifestUrlInput(next.hostedManifestUrl);
+    setManifestSavedToast('Catalog URL saved. Packs screen will use this manifest.');
+    setTimeout(() => setManifestSavedToast(null), 2500);
+  };
+
+  const handleResetHostedManifestUrl = async () => {
+    const next = await saveDeveloperSettings({
+      hostedManifestUrl: DEFAULT_HOSTED_MANIFEST_URL,
+    });
+    setDevSettings(next);
+    setManifestUrlInput(next.hostedManifestUrl);
+    setManifestSavedToast('Reset to default catalog manifest URL.');
+    setTimeout(() => setManifestSavedToast(null), 2500);
   };
 
   const handleGenerateDemoData = async () => {
@@ -1728,6 +1753,53 @@ export const SettingsView: React.FC = () => {
 
           {devSettings.showDeveloperTools && (
             <div className="pt-4 border-t border-[var(--border)] space-y-4 text-xs">
+              {/* Hosted Catalog Manifest URL */}
+              <div className="p-3.5 rounded-2xl bg-[var(--surface-muted)]/70 border border-[var(--border)] space-y-2.5">
+                <div className="space-y-0.5">
+                  <label
+                    htmlFor="hosted-manifest-url-input"
+                    className="font-bold text-[var(--text)] block"
+                  >
+                    Hosted Catalog Manifest URL
+                  </label>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Configurable address for downloading language dictionaries, frequency lists, and credits.
+                  </p>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="hosted-manifest-url-input"
+                    type="url"
+                    value={manifestUrlInput}
+                    onChange={(e) => setManifestUrlInput(e.target.value)}
+                    placeholder={DEFAULT_HOSTED_MANIFEST_URL}
+                    className="flex-1 min-h-[40px] px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleSaveHostedManifestUrl}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold transition whitespace-nowrap"
+                    >
+                      Save URL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetHostedManifestUrl}
+                      className="min-h-[40px] px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-muted)] text-[var(--text-secondary)] font-semibold transition whitespace-nowrap"
+                    >
+                      Reset Default
+                    </button>
+                  </div>
+                </div>
+                {manifestSavedToast && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <CheckCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{manifestSavedToast}</span>
+                  </div>
+                )}
+              </div>
+
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-[var(--surface-muted)]/70 border border-[var(--border)]">
                 <div className="space-y-0.5">
                   <div className="font-bold text-[var(--text)]">Include demo data in Statistics</div>

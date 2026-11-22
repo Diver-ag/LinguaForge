@@ -9,11 +9,15 @@ import {
   reindexEnglishGlosses,
   clearAllLanguageData,
   clearUserStudyData,
+  lookupFrequencyRank,
   type DictionaryMetaItem,
   type ImportRecord,
   type ImportKind,
+  type JmdictEntryItem,
   type KanjiEntryItem,
 } from '../../db/db';
+import { collectNormalizedForms, normalizeLookupKey } from '../../core/textNormalize';
+import { deriveBandFromRank } from '../../packs/japanese/jmdictFrequency';
 import {
   getKuromojiCacheStatus,
   installKuromojiOffline,
@@ -35,6 +39,16 @@ import {
   type DeveloperSettings,
 } from '../../core/studySettings';
 import { LanguagePackManagerGrid } from './LanguagePackManagerGrid';
+import {
+  DEFAULT_HOSTED_MANIFEST_URL,
+  fetchHostedCatalogManifest,
+  getCachedHostedManifest,
+  getHostedCreditsCache,
+  getHostedManifestUrl,
+  resolveHostedFileUrl,
+  type HostedCatalogManifest,
+  type HostedCreditRecord,
+} from '../../core/hostedCatalog';
 import {
   Package,
   CheckCircle2,
@@ -62,6 +76,9 @@ import {
   ShieldCheck,
   AlertTriangle,
   BarChart3,
+  ExternalLink,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 
 export const LanguagePacksView: React.FC = () => {
@@ -86,10 +103,36 @@ export const LanguagePacksView: React.FC = () => {
   // JMdict dictionary pack state
   const [dictMeta, setDictMeta] = useState<DictionaryMetaItem | null>(null);
   const [actualJmdictCount, setActualJmdictCount] = useState<number>(0);
+  const [dictCountByLang, setDictCountByLang] = useState<Record<string, number>>({});
+  const [freqCountByLang, setFreqCountByLang] = useState<Record<string, number>>({});
   const [isLoadingMeta, setIsLoadingMeta] = useState(true);
+
+  // Per-language word lookup test box state (non-Japanese developer diagnostics)
+  const [wordSearchByLang, setWordSearchByLang] = useState<Record<string, string>>({});
+  const [wordSearchResultByLang, setWordSearchResultByLang] = useState<
+    Record<
+      string,
+      {
+        query: string;
+        entries: JmdictEntryItem[];
+        rank: number | null;
+        band?: string;
+        freqWord?: string;
+        freqImportIds?: string[];
+      } | null
+    >
+  >({});
+  const [isSearchingWordByLang, setIsSearchingWordByLang] = useState<Record<string, boolean>>({});
+  const wordLookupSeqRef = useRef<Record<string, number>>({});
 
   // Multi-import records list (Requirement 1 & 7)
   const [importsList, setImportsList] = useState<ImportRecord[]>([]);
+
+  // Hosted catalog manifest & credits cache for Credits & Licenses section
+  const [hostedManifest, setHostedManifest] = useState<HostedCatalogManifest | null>(null);
+  const [hostedManifestUrl, setHostedManifestUrl] = useState<string>(DEFAULT_HOSTED_MANIFEST_URL);
+  const [hostedCreditsCache, setHostedCreditsCache] = useState<Record<string, HostedCreditRecord>>({});
+  const [expandedCreditLangs, setExpandedCreditLangs] = useState<Record<string, boolean>>({});
 
   // Kanji data status and inspection test box (Requirement 2)
   const [storedKanjiCount, setStoredKanjiCount] = useState<number>(0);
@@ -118,6 +161,7 @@ export const LanguagePacksView: React.FC = () => {
 
   // Import modal state
   const [showImportModal, setShowImportModal] = useState(false);
+  const [importTargetLangId, setImportTargetLangId] = useState<string>(activeLanguageId);
   const [importTab, setImportTab] = useState<'upload' | 'url' | 'sample'>('upload');
   const [selectedKind, setSelectedKind] = useState<ImportKind>('dictionary');
   const [urlInput, setUrlInput] = useState('');
@@ -146,6 +190,7 @@ export const LanguagePacksView: React.FC = () => {
     kind: string;
     fileName: string;
     count: number;
+    hasDictionary?: boolean;
     matchedCount?: number;
     unmatchedCount?: number;
     ambiguousCount?: number;
@@ -219,15 +264,52 @@ export const LanguagePacksView: React.FC = () => {
       const kCache = await getKuromojiCacheStatus();
       setKuromojiCache(kCache);
 
-      // 3. JMdict real table count & metadata
+      // 3. JMdict & per-language real table counts & metadata
       const count = await db.jmdictEntries.where('languageCode').equals('ja').count();
       setActualJmdictCount(count);
       const meta = await getDictionaryMeta('ja');
       setDictMeta(meta);
 
-      // 4. Multi-pack imports table
+      const packs = getAllLanguagePacks();
+      const nextDictCounts: Record<string, number> = {};
+      const nextFreqCounts: Record<string, number> = {};
+      await Promise.all(
+        packs.map(async (p) => {
+          const [dCnt, fCnt] = await Promise.all([
+            db.jmdictEntries
+              .where('languageCode')
+              .equals(p.id)
+              .filter((r) => !r.kinds?.includes('sentences'))
+              .count(),
+            db.frequencyEntries.where('languageCode').equals(p.id).count().catch(() => 0),
+          ]);
+          nextDictCounts[p.id] = dCnt;
+          nextFreqCounts[p.id] = fCnt;
+        })
+      );
+      setDictCountByLang(nextDictCounts);
+      setFreqCountByLang(nextFreqCounts);
+
+      // 4. Multi-pack imports table & hosted manifest/credits
       const allImports = await getImports();
       setImportsList(allImports);
+
+      const [manifestUrlVal, cachedManifest, creditsMap] = await Promise.all([
+        getHostedManifestUrl(),
+        getCachedHostedManifest(),
+        getHostedCreditsCache(),
+      ]);
+      setHostedManifestUrl(manifestUrlVal);
+      setHostedCreditsCache(creditsMap);
+      if (cachedManifest?.manifest) {
+        setHostedManifest(cachedManifest.manifest);
+      } else {
+        fetchHostedCatalogManifest({ manifestUrl: manifestUrlVal })
+          .then((res) => {
+            if (res.manifest) setHostedManifest(res.manifest);
+          })
+          .catch(() => {});
+      }
 
       // 4b. Stored Kanji counts & breakdown (Requirement 2)
       try {
@@ -308,6 +390,92 @@ export const LanguagePacksView: React.FC = () => {
       cancelled = true;
     };
   }, [kanjiSearchChar, storedKanjiCount]);
+
+  // Live inspection query for per-language "Look up a word" test box
+  const runWordLookupInspection = useCallback(async (langId: string, rawQuery: string) => {
+    const trimmed = rawQuery.trim();
+    const seq = (wordLookupSeqRef.current[langId] || 0) + 1;
+    wordLookupSeqRef.current[langId] = seq;
+
+    if (!trimmed) {
+      setWordSearchResultByLang((prev) => ({ ...prev, [langId]: null }));
+      setIsSearchingWordByLang((prev) => ({ ...prev, [langId]: false }));
+      return;
+    }
+
+    setIsSearchingWordByLang((prev) => ({ ...prev, [langId]: true }));
+    try {
+      const queryForms = collectNormalizedForms([trimmed], langId);
+      const targetNorm = normalizeLookupKey(trimmed, langId);
+      const dbRaw =
+        queryForms.length > 0
+          ? await db.jmdictEntries
+              .where('forms')
+              .anyOf(queryForms)
+              .filter((r) => r.languageCode === langId && !r.kinds?.includes('sentences'))
+              .toArray()
+          : [];
+
+      dbRaw.sort((a, b) => {
+        const aExact = normalizeLookupKey(a.primaryWord, langId) === targetNorm ? 1 : 0;
+        const bExact = normalizeLookupKey(b.primaryWord, langId) === targetNorm ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        return (b.priorityScore || 0) - (a.priorityScore || 0);
+      });
+
+      const extraTerms = Array.from(
+        new Set([trimmed, ...dbRaw.map((e) => e.primaryWord)].filter(Boolean))
+      );
+      const freqRow = await lookupFrequencyRank(langId, extraTerms);
+      const rank = freqRow && freqRow.rank > 0 ? freqRow.rank : dbRaw[0]?.frequencyRank ?? null;
+      const band = rank && rank > 0 ? deriveBandFromRank(rank) : undefined;
+
+      if (wordLookupSeqRef.current[langId] === seq) {
+        setWordSearchResultByLang((prev) => ({
+          ...prev,
+          [langId]: {
+            query: trimmed,
+            entries: dbRaw,
+            rank: rank && rank > 0 ? rank : null,
+            band,
+            freqWord: freqRow?.word,
+            freqImportIds: freqRow?.importIds,
+          },
+        }));
+      }
+    } catch (err) {
+      console.warn('Word lookup test box error:', err);
+      if (wordLookupSeqRef.current[langId] === seq) {
+        setWordSearchResultByLang((prev) => ({
+          ...prev,
+          [langId]: { query: trimmed, entries: [], rank: null },
+        }));
+      }
+    } finally {
+      if (wordLookupSeqRef.current[langId] === seq) {
+        setIsSearchingWordByLang((prev) => ({ ...prev, [langId]: false }));
+      }
+    }
+  }, []);
+
+  // Re-run active word inspection queries whenever stored imports/counts change
+  useEffect(() => {
+    for (const [langId, q] of Object.entries(wordSearchByLang)) {
+      if (q && q.trim()) {
+        runWordLookupInspection(langId, q);
+      }
+    }
+  }, [importsList, dictCountByLang, freqCountByLang, runWordLookupInspection]);
+
+  const openImportModal = (targetLangId: string, kind: ImportKind) => {
+    setImportTargetLangId(targetLangId);
+    setSelectedKind(kind);
+    setImportTab('upload');
+    setKanjiPreviewFiles([]);
+    setActivePreviewIndex(0);
+    setImportError(null);
+    setShowImportModal(true);
+  };
 
   // Handle Kuromoji and generic asset downloads
   const handleDownloadAsset = async (packId: string, asset: any) => {
@@ -576,12 +744,13 @@ export const LanguagePacksView: React.FC = () => {
         setActivePreviewIndex(0);
         setImportStatusMessage('');
 
-        // Display summary modal with matched/unmatched (for vocab/frequency) or per-level/duplicate/skipped (for kanji-levels)
+        // Display summary modal with matched/unmatched (for jlpt), saved/matched (for frequency), or per-level/duplicate/skipped (for kanji-levels)
         setImportSummary({
           isOpen: true,
           kind: data.kind,
           fileName: data.fileName || startPayload.fileName || `${data.kind} dataset`,
           count: data.count,
+          hasDictionary: data.hasDictionary,
           matchedCount: data.matchedCount,
           unmatchedCount: data.unmatchedCount,
           ambiguousCount: data.ambiguousCount,
@@ -606,9 +775,10 @@ export const LanguagePacksView: React.FC = () => {
       setImportError(err.message || 'Worker thread failed');
     };
 
+    const effectiveLangCode = startPayload.languageCode || importTargetLangId || activeLanguageId;
     worker.postMessage({
       type: 'start',
-      languageCode: activeLanguageId,
+      languageCode: effectiveLangCode,
       explicitKind: selectedKind,
       ...startPayload,
     });
@@ -894,30 +1064,21 @@ export const LanguagePacksView: React.FC = () => {
 
                     <div className="flex items-center gap-2 flex-wrap">
                       <button
-                        onClick={() => {
-                          setSelectedKind('dictionary');
-                          setShowImportModal(true);
-                        }}
+                        onClick={() => openImportModal(pack.id, 'dictionary')}
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
                       >
                         <Upload className="w-3.5 h-3.5" />
                         Import Pack
                       </button>
                       <button
-                        onClick={() => {
-                          setSelectedKind('jlpt');
-                          setShowImportModal(true);
-                        }}
+                        onClick={() => openImportModal(pack.id, 'jlpt')}
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/40 text-xs font-bold transition active:scale-95"
                       >
                         <Award className="w-3.5 h-3.5" />
                         Import JLPT List
                       </button>
                       <button
-                        onClick={() => {
-                          setSelectedKind('frequency');
-                          setShowImportModal(true);
-                        }}
+                        onClick={() => openImportModal(pack.id, 'frequency')}
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/40 text-xs font-bold transition active:scale-95"
                       >
                         <BarChart3 className="w-3.5 h-3.5" />
@@ -1034,10 +1195,7 @@ export const LanguagePacksView: React.FC = () => {
 
                     <div className="flex items-center gap-2">
                       <button
-                        onClick={() => {
-                          setSelectedKind('kanji-levels');
-                          setShowImportModal(true);
-                        }}
+                        onClick={() => openImportModal(pack.id, 'kanji-levels')}
                         className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
                       >
                         <Upload className="w-3.5 h-3.5" />
@@ -1175,6 +1333,183 @@ export const LanguagePacksView: React.FC = () => {
                 </div>
               )}
 
+              {/* Non-Japanese Dictionary, Standalone Frequency & Word Lookup Test Box */}
+              {!isJapanese && (
+                <div className="p-6 bg-gradient-to-r from-indigo-50/50 to-teal-50/50 dark:from-slate-800/40 dark:to-indigo-950/20 border-b border-slate-200 dark:border-slate-800 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Database className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                        <h3 className="font-bold text-base text-slate-900 dark:text-white">
+                          Dictionary & Frequency Database
+                        </h3>
+                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                          {(dictCountByLang[pack.id] || 0).toLocaleString()} dict entries
+                        </span>
+                        <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
+                          {(freqCountByLang[pack.id] || 0).toLocaleString()} frequency words
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xl leading-relaxed">
+                        Supports CSV/TSV/JSON dictionaries (<code className="font-mono">word, reading, meaning, pos, level</code>) and standalone frequency lists stored strictly for {pack.name}.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        onClick={() => openImportModal(pack.id, 'dictionary')}
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition active:scale-95"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        Import Dictionary
+                      </button>
+                      <button
+                        onClick={() => openImportModal(pack.id, 'frequency')}
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/40 text-xs font-bold transition active:scale-95"
+                      >
+                        <BarChart3 className="w-3.5 h-3.5" />
+                        Import Frequency
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* "Look up a word" test box */}
+                  <div className="p-4 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/50 bg-white dark:bg-slate-900 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <h4 className="font-bold text-xs sm:text-sm text-slate-900 dark:text-white flex items-center gap-1.5">
+                          <span>Look up a word</span>
+                          <span className="text-[10px] font-normal text-slate-400">(Device inspection test box)</span>
+                        </h4>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Type a {pack.name} word to verify exact dictionary entries and standalone frequency rank stored in IndexedDB.
+                        </p>
+                      </div>
+                      <div className="relative w-full sm:w-56">
+                        <input
+                          type="text"
+                          value={wordSearchByLang[pack.id] || ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setWordSearchByLang((prev) => ({ ...prev, [pack.id]: val }));
+                            runWordLookupInspection(pack.id, val);
+                          }}
+                          placeholder={`Type a ${pack.name} word...`}
+                          className="w-full px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-800 bg-indigo-50/40 dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 font-semibold text-sm shadow-inner"
+                        />
+                      </div>
+                    </div>
+
+                    {isSearchingWordByLang[pack.id] && (
+                      <div className="flex items-center gap-2 text-xs text-slate-400 py-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-500" />
+                        <span>Querying {pack.name} dictionary &amp; frequency tables...</span>
+                      </div>
+                    )}
+
+                    {!isSearchingWordByLang[pack.id] &&
+                      wordSearchResultByLang[pack.id] &&
+                      (wordSearchByLang[pack.id] || '').trim() && (
+                        (() => {
+                          const res = wordSearchResultByLang[pack.id]!;
+                          return (
+                            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5 text-xs">
+                              {/* Stored Frequency Row */}
+                              <div className="flex items-center justify-between gap-2 flex-wrap pb-2 border-b border-slate-200/80 dark:border-slate-700/80">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-bold text-slate-600 dark:text-slate-300">
+                                    Frequency rank:
+                                  </span>
+                                  {res.rank ? (
+                                    <>
+                                      {res.band && (
+                                        <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                                          {res.band}
+                                        </span>
+                                      )}
+                                      <span className="text-xs px-2 py-0.5 rounded-full bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300 font-mono font-bold">
+                                        #{res.rank.toLocaleString()}
+                                      </span>
+                                      {res.freqWord && (
+                                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                          (key: <code className="font-mono">{res.freqWord}</code>)
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-400">
+                                      No frequency data
+                                    </span>
+                                  )}
+                                </div>
+                                {res.freqImportIds && res.freqImportIds.length > 0 && (
+                                  <span className="text-[10px] font-mono text-slate-400">
+                                    Freq imports: {res.freqImportIds.join(', ')}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Stored Dictionary Entries */}
+                              {res.entries.length === 0 ? (
+                                <div className="text-slate-500 dark:text-slate-400">
+                                  No dictionary entry stored for <strong>"{res.query}"</strong> in {pack.name}.
+                                </div>
+                              ) : (
+                                <div className="space-y-2">
+                                  <span className="font-bold text-slate-600 dark:text-slate-300 block">
+                                    Stored dictionary entries ({res.entries.length}):
+                                  </span>
+                                  {res.entries.slice(0, 5).map((entry) => {
+                                    const posList = Array.from(
+                                      new Set(entry.senses?.flatMap((s) => s.partsOfSpeech || []) || [])
+                                    );
+                                    const meaningsList = entry.senses?.flatMap((s) => s.glosses || []) || [];
+                                    return (
+                                      <div
+                                        key={entry.id}
+                                        className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-1"
+                                      >
+                                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                                          <div className="flex items-center gap-2 flex-wrap">
+                                            <span className="font-bold text-sm text-indigo-700 dark:text-indigo-300">
+                                              {entry.primaryWord}
+                                            </span>
+                                            {entry.primaryReading && entry.primaryReading !== entry.primaryWord && (
+                                              <span className="text-slate-500 dark:text-slate-400 font-mono">
+                                                [{entry.primaryReading}]
+                                              </span>
+                                            )}
+                                            {posList.length > 0 && (
+                                              <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-semibold">
+                                                {posList.join(', ')}
+                                              </span>
+                                            )}
+                                            {entry.jlptLevel && (
+                                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 font-bold">
+                                                {entry.jlptLevel}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <span className="text-[10px] font-mono text-slate-400">
+                                            Imports: {entry.importIds?.join(', ') || 'none'}
+                                          </span>
+                                        </div>
+                                        <div className="text-slate-700 dark:text-slate-200">
+                                          {meaningsList.join('; ') || '(no meanings)'}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()
+                      )}
+                  </div>
+                </div>
+              )}
+
               {/* Imported Data List Section (Requirement 7: shows total at top, each with its own Delete) */}
               <div className="p-6 border-b border-slate-100 dark:border-slate-800 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1193,10 +1528,7 @@ export const LanguagePacksView: React.FC = () => {
                   <div className="flex items-center gap-3 self-start sm:self-auto flex-wrap">
                     {isJapanese && (
                       <button
-                        onClick={() => {
-                          setSelectedKind('kanji-levels');
-                          setShowImportModal(true);
-                        }}
+                        onClick={() => openImportModal(pack.id, 'kanji-levels')}
                         className="text-xs font-bold text-amber-600 dark:text-amber-400 hover:underline flex items-center gap-1"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
@@ -1204,10 +1536,7 @@ export const LanguagePacksView: React.FC = () => {
                       </button>
                     )}
                     <button
-                      onClick={() => {
-                        setSelectedKind('dictionary');
-                        setShowImportModal(true);
-                      }}
+                      onClick={() => openImportModal(pack.id, 'dictionary')}
                       className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
                     >
                       <Upload className="w-3.5 h-3.5" />
@@ -1219,13 +1548,12 @@ export const LanguagePacksView: React.FC = () => {
                 {packImports.length === 0 ? (
                   <div className="p-6 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-center space-y-2">
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      No external datasets imported yet for {pack.name}. You can import multiple packs at once (JMdict common, full JMdict, names, kanji, sentences, JLPT lists).
+                      {isJapanese
+                        ? `No external datasets imported yet for ${pack.name}. You can import multiple packs at once (JMdict common, full JMdict, names, kanji, sentences, JLPT lists).`
+                        : `No external datasets imported yet for ${pack.name}. You can import CSV/TSV/JSON dictionaries, frequency lists, or example sentences for ${pack.name}.`}
                     </p>
                     <button
-                      onClick={() => {
-                        setSelectedKind('dictionary');
-                        setShowImportModal(true);
-                      }}
+                      onClick={() => openImportModal(pack.id, 'dictionary')}
                       className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 text-xs font-bold transition"
                     >
                       <Upload className="w-3.5 h-3.5" />
@@ -1427,10 +1755,7 @@ export const LanguagePacksView: React.FC = () => {
                             {!isInstalled ? (
                               asset.id === 'jmdict-core' ? (
                                 <button
-                                  onClick={() => {
-                                    setSelectedKind('dictionary');
-                                    setShowImportModal(true);
-                                  }}
+                                  onClick={() => openImportModal(pack.id, 'dictionary')}
                                   className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition shadow-sm"
                                 >
                                   <Upload className="w-3.5 h-3.5" />
@@ -1603,20 +1928,169 @@ export const LanguagePacksView: React.FC = () => {
           </div>
         </section>
 
-        {/* Credits & Dataset Licenses */}
-        <section className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3">
+          </>
+        )}
+
+        {/* Credits & Dataset Licenses (Always visible in Default & Developer modes) */}
+        <section
+          aria-label="Credits and Dataset Licenses"
+          className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
+        >
           <div className="flex items-center gap-2">
             <Info className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Data Sources, Attribution & Licenses
+              Data Sources, Attribution &amp; Licenses
             </h3>
           </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400 space-y-2 leading-relaxed">
+
+          {/* Installed Hosted Languages Credits */}
+          {(() => {
+            const installedHostedCodes = new Set(
+              importsList
+                .filter((imp) => imp.sourceTag === 'hosted')
+                .map((imp) => imp.languageCode)
+            );
+            const installedHostedLanguages = (hostedManifest?.languages || []).filter((lang) =>
+              installedHostedCodes.has(lang.code)
+            );
+
+            // Fallback entries if hosted imports exist while offline without cached manifest
+            const unmatchedCodes = Array.from(installedHostedCodes).filter(
+              (code) => !installedHostedLanguages.some((l) => l.code === code)
+            );
+
+            if (installedHostedLanguages.length === 0 && unmatchedCodes.length === 0) {
+              return (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Source attribution and license notices for downloaded language packs appear here once a language is installed.
+                </p>
+              );
+            }
+
+            return (
+              <div className="space-y-2.5">
+                {installedHostedLanguages.map((lang) => {
+                  const creditsFile = lang.files.find((f) => f.kind === 'credits');
+                  const creditsUrl = creditsFile
+                    ? resolveHostedFileUrl(creditsFile.url, hostedManifestUrl)
+                    : null;
+                  const cachedCredit = hostedCreditsCache[lang.code];
+                  const isExpanded = Boolean(expandedCreditLangs[lang.code]);
+
+                  return (
+                    <div
+                      key={lang.code}
+                      className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2">
+                          <span className="text-base">{lang.badge || '🌐'}</span>
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">
+                            {lang.nativeName} ({lang.name})
+                          </span>
+                          {lang.license && (
+                            <span className="text-[11px] px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium">
+                              {lang.license}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {cachedCredit?.text && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedCreditLangs((prev) => ({
+                                  ...prev,
+                                  [lang.code]: !prev[lang.code],
+                                }))
+                              }
+                              className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 inline-flex items-center gap-1"
+                            >
+                              {isExpanded ? (
+                                <>
+                                  Hide credits <ChevronUp className="w-3 h-3" />
+                                </>
+                              ) : (
+                                <>
+                                  View credits text <ChevronDown className="w-3 h-3" />
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {creditsUrl && (
+                            <a
+                              href={creditsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1"
+                            >
+                              Credits file <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                      {lang.sources && (
+                        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                          <span className="font-semibold">Sources:</span> {lang.sources}
+                        </p>
+                      )}
+                      {isExpanded && cachedCredit?.text && (
+                        <pre className="mt-2 p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 whitespace-pre-wrap break-words max-h-48 overflow-y-auto font-sans">
+                          {cachedCredit.text}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {unmatchedCodes.map((code) => {
+                  const cachedCredit = hostedCreditsCache[code];
+                  const creditImp = importsList.find(
+                    (i) =>
+                      i.languageCode === code &&
+                      i.sourceTag === 'hosted' &&
+                      i.kind === 'other' &&
+                      i.fileUrl
+                  );
+                  return (
+                    <div
+                      key={code}
+                      className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white uppercase">
+                          {code}
+                        </span>
+                        {(cachedCredit?.url || creditImp?.fileUrl) && (
+                          <a
+                            href={cachedCredit?.url || creditImp?.fileUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1"
+                          >
+                            Credits file <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                      {cachedCredit?.text && (
+                        <pre className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 whitespace-pre-wrap break-words max-h-36 overflow-y-auto font-sans">
+                          {cachedCredit.text}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
+
+          {/* Japanese Built-in Dataset Credits */}
+          <div className="text-xs text-slate-500 dark:text-slate-400 space-y-2 leading-relaxed pt-2 border-t border-slate-100 dark:border-slate-800">
             <p>
-              • <strong>Kanji JLPT Datasets & Lists</strong>: Community-curated JLPT distributions (N5 beginner to N1 advanced). Note that the Japan Foundation and Japan Educational Exchanges and Services do not publish official fixed kanji lists.
+              • <strong>Kanji JLPT Datasets &amp; Lists</strong>: Community-curated JLPT distributions (N5 beginner to N1 advanced). Note that the Japan Foundation and Japan Educational Exchanges and Services do not publish official fixed kanji lists.
             </p>
             <p>
-              • <strong>KANJIDIC2 & JMdict</strong>: Property of the Electronic Dictionary Research and Development Group (EDRDG), used in conformance with the Group's licence (Creative Commons Attribution-ShareAlike 3.0 Unported — CC BY-SA 3.0).
+              • <strong>KANJIDIC2 &amp; JMdict</strong>: Property of the Electronic Dictionary Research and Development Group (EDRDG), used in conformance with the Group&apos;s licence (Creative Commons Attribution-ShareAlike 3.0 Unported — CC BY-SA 3.0).
             </p>
             <p>
               • <strong>JMnedict</strong>: Japanese Names Dictionary, maintained by EDRDG.
@@ -1626,8 +2100,6 @@ export const LanguagePacksView: React.FC = () => {
             </p>
           </div>
         </section>
-          </>
-        )}
       </main>
 
       {/* Duplicate Fingerprint / Replace Confirmation Modal (Requirement 2) */}
@@ -1797,11 +2269,17 @@ export const LanguagePacksView: React.FC = () => {
             } max-h-[90vh] overflow-y-auto bg-[var(--surface)] border border-[var(--border)] rounded-3xl shadow-2xl p-6 space-y-4`}
           >
             <div className="flex items-center justify-between border-b border-[var(--border)] pb-3">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <Database className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
                 <h3 className="font-bold text-base text-[var(--text)]">
                   Import Pack or Dataset
                 </h3>
+                <span className="text-xs px-2.5 py-0.5 rounded-full font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                  {(() => {
+                    const tp = allPacks.find((p) => p.id === importTargetLangId);
+                    return tp ? `${tp.flagEmoji} ${tp.name}` : importTargetLangId.toUpperCase();
+                  })()}
+                </span>
               </div>
               <button
                 onClick={() => {
@@ -1823,26 +2301,27 @@ export const LanguagePacksView: React.FC = () => {
                   Pack Kind:
                 </label>
                 <div className="flex flex-wrap gap-1.5 text-xs font-semibold">
-                  {(['dictionary', 'names', 'kanji-levels', 'sentences', 'jlpt', 'frequency'] as ImportKind[]).map(
-                    (k) => (
-                      <button
-                        key={k}
-                        onClick={() => {
-                          setSelectedKind(k);
-                          setKanjiPreviewFiles([]);
-                          setActivePreviewIndex(0);
-                          setImportError(null);
-                        }}
-                        className={`px-3 py-1 rounded-xl transition ${
-                          selectedKind === k
-                            ? 'bg-indigo-600 text-white shadow-xs'
-                            : 'bg-[var(--surface-muted)] text-[var(--text-secondary)] hover:bg-[var(--border)]'
-                        }`}
-                      >
-                        {k === 'kanji-levels' ? 'KANJI LEVELS' : k.toUpperCase()}
-                      </button>
-                    )
-                  )}
+                  {(importTargetLangId === 'ja'
+                    ? (['dictionary', 'names', 'kanji-levels', 'sentences', 'jlpt', 'frequency'] as ImportKind[])
+                    : (['dictionary', 'frequency', 'sentences'] as ImportKind[])
+                  ).map((k) => (
+                    <button
+                      key={k}
+                      onClick={() => {
+                        setSelectedKind(k);
+                        setKanjiPreviewFiles([]);
+                        setActivePreviewIndex(0);
+                        setImportError(null);
+                      }}
+                      className={`px-3 py-1 rounded-xl transition ${
+                        selectedKind === k
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'bg-[var(--surface-muted)] text-[var(--text-secondary)] hover:bg-[var(--border)]'
+                      }`}
+                    >
+                      {k === 'kanji-levels' ? 'KANJI LEVELS' : k.toUpperCase()}
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -2172,6 +2651,28 @@ export const LanguagePacksView: React.FC = () => {
                       </div>
                     )}
 
+                    {selectedKind === 'dictionary' && (
+                      <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-left text-xs space-y-1.5 max-w-md mx-auto">
+                        <div className="font-bold text-indigo-900 dark:text-indigo-300 flex items-center gap-1.5">
+                          <BookOpen className="w-4 h-4 text-indigo-500" />
+                          <span>Dictionary Format (CSV / TSV / JSON / JSONL)</span>
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-400">
+                          CSV/TSV columns: <code className="font-mono font-semibold">word, reading, meaning, pos, level</code> (reading and level optional). Separate meanings with <code className="font-mono">; </code> and parts of speech with <code className="font-mono">, </code>.
+                        </p>
+                        <div className="p-2 rounded bg-white/80 dark:bg-slate-900/80 font-mono text-[11px] text-slate-700 dark:text-slate-300 border border-indigo-100 dark:border-indigo-900">
+                          word,reading,meaning,pos,level<br />
+                          maison,,house; home,noun,A1<br />
+                          parler,,speak; talk,verb,A1
+                        </div>
+                        {importTargetLangId === 'ja' && (
+                          <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                            Also supports <code className="font-mono">jmdict-simplified</code> JSON for Japanese.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     {selectedKind === 'frequency' && (
                       <div className="p-3 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-left text-xs space-y-1.5 max-w-md mx-auto">
                         <div className="font-bold text-teal-900 dark:text-teal-300 flex items-center gap-1.5">
@@ -2183,12 +2684,11 @@ export const LanguagePacksView: React.FC = () => {
                         </p>
                         <div className="p-2 rounded bg-white/80 dark:bg-slate-900/80 font-mono text-[11px] text-slate-700 dark:text-slate-300 border border-teal-100 dark:border-teal-900">
                           word,rank<br />
-                          日本,120<br />
-                          見る,180<br />
-                          食べる,350
+                          maison,450<br />
+                          parler,210
                         </div>
                         <p className="text-[11px] text-teal-700 dark:text-teal-300">
-                          Matches by kanji form and reading, overriding priority-tag frequency bands.
+                          Stored in its own language-scoped frequency table and attached automatically at lookup time (works even if imported before a dictionary).
                         </p>
                       </div>
                     )}
@@ -2551,6 +3051,28 @@ export const LanguagePacksView: React.FC = () => {
                         Not a single kanji character
                       </span>
                     </div>
+                  </div>
+                </div>
+              ) : importSummary.kind === 'frequency' ? (
+                <div className="space-y-3 pt-1">
+                  <div className="p-3.5 rounded-2xl bg-teal-50/80 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-teal-800 dark:text-teal-300">
+                        Frequency List Saved
+                      </span>
+                      <span className="text-sm font-bold font-mono text-teal-700 dark:text-teal-300">
+                        {importSummary.count.toLocaleString()} words saved
+                      </span>
+                    </div>
+                    {importSummary.hasDictionary ? (
+                      <p className="text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                        {(importSummary.matchedCount ?? 0).toLocaleString()} words match your installed dictionary.
+                      </p>
+                    ) : (
+                      <p className="text-xs text-teal-700 dark:text-teal-300 font-medium">
+                        Saved. These will match once a dictionary is installed.
+                      </p>
+                    )}
                   </div>
                 </div>
               ) : (

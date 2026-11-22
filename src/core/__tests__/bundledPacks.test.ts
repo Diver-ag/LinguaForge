@@ -582,6 +582,31 @@ async function runTests() {
     await removeBundledPackFromRegistry(starterCommonPack.id, { clearDbEntries: true });
 
     // 4d. Deduplication Test 3: manual import (imp-*) prevents bundled duplicate unless overwriteManualImports: true
+    await addCustomBundledPackByUrl({
+      languageId: 'es',
+      category: 'core-dict',
+      title: 'Spanish Test Dictionary',
+      url: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/es.json.gz',
+    });
+    await addCustomBundledPackByUrl({
+      languageId: 'es',
+      category: 'examples',
+      title: 'Spanish Test Examples',
+      url: '/packs/es-examples.csv',
+    });
+    await addCustomBundledPackByUrl({
+      languageId: 'de',
+      category: 'core-dict',
+      title: 'German Test Dictionary',
+      url: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/de.json.gz',
+    });
+    await addCustomBundledPackByUrl({
+      languageId: 'de',
+      category: 'examples',
+      title: 'German Test Examples',
+      url: '/packs/de-examples.csv',
+    });
+
     await db.imports.put({
       importId: 'imp-manual-es-ex',
       languageCode: 'es',
@@ -614,7 +639,6 @@ async function runTests() {
 
     // 4e. Resilient Batch Install + Partial Language Status + Retry Failed
     brokenUrls.add('/packs/de-examples.csv');
-    // Also simulate Spanish cloud failure in cloud-strict mode while es-examples succeeds -> partial!
     brokenUrls.add('https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/es.json.gz');
     await db.installedPacks.clear();
     await db.settings.delete(INSTALLED_BUNDLED_PACKS_KEY);
@@ -625,7 +649,7 @@ async function runTests() {
       overwriteManualImports: true,
       skipRemoteManifest: true,
     });
-    // Batch did NOT abort; de-core-dict + es-examples + fr/etc proceeded!
+    // Batch did NOT abort; de-core-dict + es-examples proceeded!
     assert.equal(resilientBatch.failedPacks.length, 2);
     assert.equal(resilientBatch.summaryText.includes('failed:'), true);
     // 'es' lost its required core-dict while es-examples succeeded -> partial!
@@ -660,6 +684,7 @@ async function runTests() {
       caughtAbort = isAbortError(err);
     }
     assert.equal(caughtAbort, true);
+    await restoreDefaultBundledPacks();
 
     // -------------------------------------------------------------------------
     // 5. Developer Options Registry: Add File/URL, Remove + Clear DB, Restore Defaults

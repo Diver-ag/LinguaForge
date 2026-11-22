@@ -14,17 +14,39 @@ import {
 } from '../../core/packFormatDetector';
 import {
   detectTabularDelimiter,
+  extractDictRowsFromTable,
+  extractExampleRowsFromTable,
+  extractFrequencyRowsFromTable,
+  parseDelimitedPackTable,
   parseRfcDelimitedText,
 } from '../../core/packCsvParser';
-import type { JmdictEntryItem, DictionaryMetaItem, ImportRecord, ImportKind, KanjiEntryItem } from '../../db/db';
+import {
+  collectNormalizedForms,
+  normalizeExactSpelling,
+  normalizeLookupKey,
+} from '../../core/textNormalize';
+import { mapFrequencyRankToLevel } from '../../core/languagePack';
+import type {
+  JmdictEntryItem,
+  DictionaryMetaItem,
+  ImportRecord,
+  ImportKind,
+  KanjiEntryItem,
+  FrequencyEntryItem,
+  PackFormItem,
+} from '../../db/db';
 
-// Worker DB connection matching LinguaForgeDatabase v6
+// Worker DB connection matching LinguaForgeDatabase v16
 class WorkerLinguaForgeDB extends Dexie {
   jmdictEntries!: Dexie.Table<JmdictEntryItem, string>;
   dictionaryMeta!: Dexie.Table<DictionaryMetaItem, string>;
   importedData!: Dexie.Table<any, number>;
   imports!: Dexie.Table<ImportRecord, string>;
   kanjiEntries!: Dexie.Table<KanjiEntryItem, string>;
+  installedPacks!: Dexie.Table<any, string>;
+  packForms!: Dexie.Table<PackFormItem, [string, string]>;
+  customPackAssets!: Dexie.Table<any, string>;
+  frequencyEntries!: Dexie.Table<FrequencyEntryItem, string>;
 
   constructor() {
     super('LinguaForgeDB');
@@ -73,6 +95,26 @@ class WorkerLinguaForgeDB extends Dexie {
       cards:
         'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, buriedUntil, state, due, exportedAt, createdAt, updatedAt',
       exportHistory: 'id, exportedAt, languageId, format',
+    });
+    this.version(11).stores({
+      cards:
+        'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, buriedUntil, state, due, exportedAt, createdAt, updatedAt',
+    });
+    this.version(12).stores({
+      cards:
+        'id, deckId, languageId, cardType, word, lemma, [lemma+reading+cardType], [languageId+deckId], level, sourceDocId, *tags, suspended, buried, buriedUntil, state, due, exportedAt, createdAt, updatedAt',
+    });
+    this.version(13).stores({
+      installedPacks: 'languageId, installedAt, updatedAt, version',
+    });
+    this.version(14).stores({
+      packForms: '[languageCode+form], languageCode, form',
+    });
+    this.version(15).stores({
+      customPackAssets: 'id, languageId, category, createdAt',
+    });
+    this.version(16).stores({
+      frequencyEntries: 'id, [languageCode+normalizedWord], languageCode, normalizedWord, rank, *importIds',
     });
   }
 }
@@ -157,24 +199,26 @@ function transformWord(
   w: any,
   index: number,
   kind: ImportKind,
-  languageCode: string
+  languageCode: string,
+  importId: string
 ): JmdictEntryItem {
   const kanjiList: { text: string; common?: boolean; tags?: string[] }[] = (w.kanji || []).map((k: any) => ({
-    text: k.text || '',
+    text: normalizeExactSpelling(String(k.text || '')),
     common: !!k.common,
     tags: Array.isArray(k.tags) ? k.tags : [],
-  }));
+  })).filter((k: { text: string }) => Boolean(k.text));
 
   const kanaList: { text: string; common?: boolean; tags?: string[] }[] = (w.kana || []).map((k: any) => ({
-    text: k.text || '',
+    text: normalizeExactSpelling(String(k.text || '')),
     common: !!k.common,
     tags: Array.isArray(k.tags) ? k.tags : [],
-  }));
+  })).filter((k: { text: string }) => Boolean(k.text));
 
-  // Collect all forms for indexing (all kanji spellings + all kana readings)
-  const formsSet = new Set<string>();
-  for (const k of kanjiList) if (k.text) formsSet.add(k.text);
-  for (const r of kanaList) if (r.text) formsSet.add(r.text);
+  // Collect all exact spellings + normalized lookup keys for indexing
+  const formTerms: string[] = [];
+  for (const k of kanjiList) if (k.text) formTerms.push(k.text);
+  for (const r of kanaList) if (r.text) formTerms.push(r.text);
+  const forms = collectNormalizedForms(formTerms, languageCode);
 
   // Collect all priority tags
   const tagsSet = new Set<string>();
@@ -215,13 +259,18 @@ function transformWord(
   const primaryWord = kanjiList[0]?.text || kanaList[0]?.text || `word-${index}`;
   const primaryReading = kanaList[0]?.text || '';
 
-  // Detect id
-  const entryId = String(w.id || `${kind}-${primaryWord}-${index}`);
+  // Keep Japanese JMdict IDs intact for backward compat; namespace non-Japanese IDs by language
+  const entryId =
+    languageCode === 'ja'
+      ? String(w.id || `${kind}-${primaryWord}-${index}`)
+      : w.id
+      ? `${languageCode}-${w.id}`
+      : `${languageCode}-${importId}-${index}-${normalizeLookupKey(primaryWord, languageCode) || index}`;
 
   return {
     id: entryId,
     languageCode,
-    forms: Array.from(formsSet),
+    forms,
     kanji: kanjiList,
     kana: kanaList,
     senses,
@@ -229,9 +278,98 @@ function transformWord(
     primaryReading,
     priorityScore: freq.priorityScore,
     priorityTags,
-    frequencyBand: freq.frequencyBand,
+    frequencyBand: priorityTags.length > 0 ? freq.frequencyBand : undefined,
     frequencyRank: freq.frequencyRank,
     importIds: [],
+    kinds: [kind],
+  };
+}
+
+// Transform general dictionary object or CSV row into a language-scoped JmdictEntryItem
+function transformGeneralWord(
+  raw: any,
+  index: number,
+  kind: ImportKind,
+  languageCode: string,
+  importId: string
+): JmdictEntryItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+
+  const wordRaw = raw.w ?? raw.word ?? raw.term ?? raw.headword ?? raw.expression ?? raw.sentence ?? '';
+  const word = normalizeExactSpelling(String(wordRaw));
+  if (!word) return null;
+
+  const traditional = typeof raw.t === 'string' ? normalizeExactSpelling(raw.t) : '';
+  const readingsRaw = raw.r ?? raw.readings ?? raw.reading ?? raw.pinyin ?? raw.kana ?? [];
+  const readings = Array.isArray(readingsRaw)
+    ? readingsRaw.map((v: any) => normalizeExactSpelling(String(v))).filter(Boolean)
+    : String(readingsRaw || '')
+        .split(/[;|]+/)
+        .map((v) => normalizeExactSpelling(v))
+        .filter(Boolean);
+
+  const meaningsRaw =
+    raw.m ?? raw.meanings ?? raw.meaning ?? raw.glosses ?? raw.definition ?? raw.translation ?? [];
+  const meanings = Array.isArray(meaningsRaw)
+    ? meaningsRaw.map((v: any) => String(v).trim()).filter(Boolean)
+    : String(meaningsRaw || '')
+        .split(/[;|]+/)
+        .map((v) => v.trim())
+        .filter(Boolean);
+
+  if (meanings.length === 0) return null;
+
+  const posRaw = raw.p ?? raw.partsOfSpeech ?? raw.pos;
+  const partsOfSpeech = Array.isArray(posRaw)
+    ? posRaw.map((v: any) => String(v).trim()).filter(Boolean)
+    : typeof posRaw === 'string' && posRaw.trim()
+    ? posRaw
+        .split(/[,;|]+/)
+        .map((v) => v.trim())
+        .filter(Boolean)
+    : [];
+
+  const rankRaw = Number(raw.f ?? raw.frequencyRank ?? raw.rank ?? raw.freq);
+  const frequencyRank = Number.isFinite(rankRaw) && rankRaw > 0 ? Math.round(rankRaw) : undefined;
+  const levelRaw = raw.level ?? raw.jlptLevel ?? raw.cefr ?? raw.hsk ?? raw.topik ?? raw.jlpt;
+  const level =
+    typeof levelRaw === 'string' && levelRaw.trim()
+      ? levelRaw.trim()
+      : mapFrequencyRankToLevel(languageCode, frequencyRank);
+
+  const aliases = Array.isArray(raw.aliases)
+    ? raw.aliases.map((v: any) => normalizeExactSpelling(String(v))).filter(Boolean)
+    : [];
+  if (traditional && traditional !== word) {
+    aliases.push(traditional);
+  }
+
+  const forms = collectNormalizedForms([word, ...readings, ...aliases], languageCode);
+  const normKey = normalizeLookupKey(word, languageCode) || String(index);
+  const entryId = raw.id
+    ? `${languageCode}-${String(raw.id)}`
+    : `${languageCode}-${importId}-${index}-${normKey}`;
+
+  const kanjiList =
+    traditional && traditional !== word
+      ? [{ text: word, common: true }, { text: traditional, common: true }]
+      : [{ text: word, common: true }];
+
+  return {
+    id: entryId,
+    languageCode,
+    forms,
+    kanji: kanjiList,
+    kana: readings.map((r) => ({ text: r })),
+    senses: [{ partsOfSpeech, glosses: meanings }],
+    primaryWord: word,
+    primaryReading: readings[0] || '',
+    priorityScore: frequencyRank ? Math.max(10, 10000 - Math.min(9990, frequencyRank)) : 100,
+    priorityTags: [],
+    frequencyRank,
+    frequencyBand: frequencyRank ? deriveBandFromRank(frequencyRank) : undefined,
+    jlptLevel: level,
+    importIds: [importId],
     kinds: [kind],
   };
 }
@@ -423,6 +561,27 @@ self.addEventListener('message', async (e: MessageEvent) => {
             }
           }
         } else {
+          if (kind === 'frequency') {
+            const oldFreqs = await workerDb.frequencyEntries
+              .where('importIds')
+              .equals(targetId)
+              .toArray();
+            for (const f of oldFreqs) {
+              const rem = (f.importIds || []).filter((id) => id !== targetId);
+              const nextRanks = { ...(f.ranksByImport || {}) };
+              delete nextRanks[targetId];
+              if (rem.length === 0) {
+                await workerDb.frequencyEntries.delete(f.id);
+              } else {
+                const remVals = Object.values(nextRanks).filter((v) => typeof v === 'number' && v > 0);
+                f.importIds = rem;
+                f.ranksByImport = nextRanks;
+                if (remVals.length > 0) f.rank = Math.min(...remVals);
+                await workerDb.frequencyEntries.put(f);
+              }
+            }
+          }
+
           const oldEntries = await workerDb.jmdictEntries
             .where('importIds')
             .equals(targetId)
@@ -726,67 +885,232 @@ self.addEventListener('message', async (e: MessageEvent) => {
       }
 
       // Check if overlay data (JLPT lists, Frequency lists)
-      if (kind === 'jlpt' || kind === 'frequency') {
+      if (kind === 'frequency') {
+        let freqRows: Array<{ word: string; rank: number }> = [];
+
+        if (isCsv) {
+          const table = parseDelimitedPackTable(text, effectiveFileName, 'frequency');
+          const extracted = extractFrequencyRowsFromTable(table);
+          freqRows = extracted.map((r) => ({ word: r.word, rank: r.rank }));
+        } else if (parsed) {
+          if (Array.isArray(parsed)) {
+            parsed.forEach((it: any, idx: number) => {
+              if (typeof it === 'string') {
+                const w = normalizeExactSpelling(it);
+                if (w) freqRows.push({ word: w, rank: idx + 1 });
+              } else if (it && typeof it === 'object') {
+                const w = normalizeExactSpelling(String(it.word ?? it.expression ?? it.text ?? it.surface ?? it.w ?? ''));
+                const r = Number(it.rank ?? it.frequencyRank ?? it.freq ?? it.f ?? idx + 1);
+                if (w && Number.isFinite(r) && r > 0) {
+                  freqRows.push({ word: w, rank: Math.round(r) });
+                }
+              }
+            });
+          } else if (typeof parsed === 'object') {
+            const list = parsed.items || parsed.words || parsed.entries;
+            if (Array.isArray(list)) {
+              list.forEach((it: any, idx: number) => {
+                if (typeof it === 'string') {
+                  const w = normalizeExactSpelling(it);
+                  if (w) freqRows.push({ word: w, rank: idx + 1 });
+                } else if (it && typeof it === 'object') {
+                  const w = normalizeExactSpelling(String(it.word ?? it.expression ?? it.text ?? it.surface ?? it.w ?? ''));
+                  const r = Number(it.rank ?? it.frequencyRank ?? it.freq ?? it.f ?? idx + 1);
+                  if (w && Number.isFinite(r) && r > 0) {
+                    freqRows.push({ word: w, rank: Math.round(r) });
+                  }
+                }
+              });
+            } else {
+              for (const [k, v] of Object.entries(parsed)) {
+                if (k === 'version' || k === 'kind') continue;
+                const w = normalizeExactSpelling(k);
+                const r = Number(v);
+                if (w && Number.isFinite(r) && r > 0) {
+                  freqRows.push({ word: w, rank: Math.round(r) });
+                }
+              }
+            }
+          }
+        }
+
+        // Deduplicate by normalizedWord keeping lowest (most frequent) rank
+        const dedupMap = new Map<string, { word: string; normalizedWord: string; rank: number }>();
+        for (const row of freqRows) {
+          const exactWord = normalizeExactSpelling(row.word);
+          const normKey = normalizeLookupKey(exactWord, languageCode);
+          if (!normKey || !Number.isFinite(row.rank) || row.rank <= 0) continue;
+          const prev = dedupMap.get(normKey);
+          if (!prev || row.rank < prev.rank) {
+            dedupMap.set(normKey, { word: exactWord, normalizedWord: normKey, rank: Math.round(row.rank) });
+          }
+        }
+
+        const uniqueFreqRows = Array.from(dedupMap.values());
+        if (uniqueFreqRows.length === 0) {
+          throw new PackLoadError({
+            packTitle: effectiveFileName,
+            filePath: url || effectiveFileName,
+            httpStatus: fetchedHttpStatus,
+            detectedFormat: detectedLabel,
+            reason: 'No valid frequency rows found (expected word and rank columns).',
+          });
+        }
+
+        const total = uniqueFreqRows.length;
+        self.postMessage({
+          type: 'status',
+          message: `Saving ${total.toLocaleString()} frequency words for ${languageCode}...`,
+        });
+
+        const FREQ_BATCH_SIZE = 2000;
+        let processed = 0;
+        const now = Date.now();
+
+        for (let i = 0; i < total; i += FREQ_BATCH_SIZE) {
+          if (isCancelled) {
+            self.postMessage({ type: 'cancelled' });
+            return;
+          }
+
+          const slice = uniqueFreqRows.slice(i, i + FREQ_BATCH_SIZE);
+          const ids = slice.map((item) => `${languageCode}:${item.normalizedWord}`);
+          const existingRows = await workerDb.frequencyEntries.bulkGet(ids);
+          const toPut: FrequencyEntryItem[] = [];
+
+          for (let j = 0; j < slice.length; j++) {
+            const item = slice[j];
+            const id = ids[j];
+            const existing = existingRows[j];
+            const ranksByImport: Record<string, number> = {
+              ...(existing?.ranksByImport || {}),
+              [importId]: item.rank,
+            };
+            const bestRank = Math.min(
+              ...Object.values(ranksByImport).filter((r): r is number => typeof r === 'number' && r > 0)
+            );
+            toPut.push({
+              id,
+              languageCode,
+              word: existing?.word || item.word,
+              normalizedWord: item.normalizedWord,
+              rank: Number.isFinite(bestRank) ? bestRank : item.rank,
+              importIds: Array.from(new Set([...(existing?.importIds || []), importId])),
+              ranksByImport,
+              updatedAt: now,
+            });
+          }
+
+          await workerDb.frequencyEntries.bulkPut(toPut);
+          processed += slice.length;
+          const percent = Math.min(100, Math.round((processed / total) * 100));
+          self.postMessage({ type: 'progress', processed, total, percent });
+          await new Promise((r) => setTimeout(r, 0));
+        }
+
+        // Check if a dictionary exists for this active language and count matches
+        const langDictEntries = await workerDb.jmdictEntries
+          .where('languageCode')
+          .equals(languageCode)
+          .filter((r) => !r.kinds?.includes('sentences'))
+          .toArray();
+        const hasDictionary = langDictEntries.length > 0;
+        let matchedCount: number | undefined = undefined;
+
+        if (hasDictionary) {
+          const dictFormSet = new Set<string>();
+          for (const entry of langDictEntries) {
+            if (entry.primaryWord) {
+              const k = normalizeLookupKey(entry.primaryWord, languageCode);
+              if (k) dictFormSet.add(k);
+            }
+            for (const f of entry.forms || []) {
+              const k = normalizeLookupKey(f, languageCode);
+              if (k) dictFormSet.add(k);
+            }
+          }
+          let matches = 0;
+          for (const item of uniqueFreqRows) {
+            if (dictFormSet.has(item.normalizedWord)) {
+              matches++;
+            }
+          }
+          matchedCount = matches;
+        }
+
+        await workerDb.imports.put({
+          importId,
+          languageCode,
+          kind: 'frequency',
+          fileName: effectiveFileName,
+          fileSize: sizeBytes,
+          fingerprint,
+          date: now,
+          entryCount: total,
+          version: (parsed && !Array.isArray(parsed) && parsed.version) || '1.0',
+        });
+
+        self.postMessage({
+          type: 'complete',
+          importId,
+          count: total,
+          fileName: effectiveFileName,
+          hasDictionary,
+          matchedCount,
+          version: (parsed && !Array.isArray(parsed) && parsed.version) || '1.0',
+          sizeBytes,
+          kind: 'frequency',
+          languageCode,
+        });
+        return;
+      }
+
+      if (kind === 'jlpt') {
         let items: any[] = [];
 
         if (isCsv) {
           const { headers, rows } = parseCsvRows(text);
-          if (kind === 'jlpt') {
-            const expIdx = headers.findIndex((h) => h.includes('exp') || h.includes('word') || h.includes('kanji'));
-            const readIdx = headers.findIndex((h) => h.includes('read') || h.includes('kana'));
-            const lvlIdx = headers.findIndex((h) => h.includes('level') || h.includes('jlpt'));
+          const expIdx = headers.findIndex((h) => h.includes('exp') || h.includes('word') || h.includes('kanji'));
+          const readIdx = headers.findIndex((h) => h.includes('read') || h.includes('kana'));
+          const lvlIdx = headers.findIndex((h) => h.includes('level') || h.includes('jlpt'));
 
-            for (const r of rows) {
-              let expression = '';
-              let reading = '';
-              let rawLevel = '';
+          for (const r of rows) {
+            let expression = '';
+            let reading = '';
+            let rawLevel = '';
 
-              if (headers.length > 0) {
-                expression = r[expIdx !== -1 ? expIdx : 0] || '';
-                reading = readIdx !== -1 ? r[readIdx] : '';
-                rawLevel = lvlIdx !== -1 ? r[lvlIdx] : (r[2] || r[1]);
-              } else {
-                if (r.length >= 3) {
-                  expression = r[0];
-                  reading = r[1];
-                  rawLevel = r[2];
-                } else if (r.length === 2) {
-                  expression = r[0];
-                  rawLevel = r[1];
-                }
-              }
-
-              let cleanLevel = rawLevel ? rawLevel.toUpperCase().replace(/\s+/g, '') : '';
-              if (/^[1-5]$/.test(cleanLevel)) cleanLevel = `N${cleanLevel}`;
-              if (/^JLPTN?[1-5]$/.test(cleanLevel)) cleanLevel = `N${cleanLevel.slice(-1)}`;
-
-              if (expression && /^N[1-5]$/.test(cleanLevel)) {
-                items.push({ expression, reading, level: cleanLevel });
+            if (headers.length > 0) {
+              expression = r[expIdx !== -1 ? expIdx : 0] || '';
+              reading = readIdx !== -1 ? r[readIdx] : '';
+              rawLevel = lvlIdx !== -1 ? r[lvlIdx] : (r[2] || r[1]);
+            } else {
+              if (r.length >= 3) {
+                expression = r[0];
+                reading = r[1];
+                rawLevel = r[2];
+              } else if (r.length === 2) {
+                expression = r[0];
+                rawLevel = r[1];
               }
             }
-          } else {
-            // frequency
-            const wordIdx = headers.findIndex((h) => h.includes('word') || h.includes('exp') || h.includes('kanji'));
-            const rankIdx = headers.findIndex((h) => h.includes('rank') || h.includes('freq') || h.includes('count'));
 
-            for (const r of rows) {
-              const word = r[wordIdx !== -1 ? wordIdx : 0] || '';
-              const rawRank = r[rankIdx !== -1 ? rankIdx : 1] || '';
-              const rank = parseInt(rawRank.replace(/[^0-9]/g, ''), 10);
-              if (word && !isNaN(rank) && rank > 0) {
-                items.push({ word, rank });
-              }
+            let cleanLevel = rawLevel ? rawLevel.toUpperCase().replace(/\s+/g, '') : '';
+            if (/^[1-5]$/.test(cleanLevel)) cleanLevel = `N${cleanLevel}`;
+            if (/^JLPTN?[1-5]$/.test(cleanLevel)) cleanLevel = `N${cleanLevel.slice(-1)}`;
+
+            if (expression && /^N[1-5]$/.test(cleanLevel)) {
+              items.push({ expression, reading, level: cleanLevel });
             }
           }
-        } else if (parsed) {
+        } else if (parsed && typeof parsed === 'object') {
           const rawItems = parsed.items || parsed.words || (Array.isArray(parsed) ? parsed : []);
-          items = rawItems.map((it: any) => ({
-            expression: it.expression || it.word || it.text || it.surface,
-            reading: it.reading || it.kana,
-            level: it.level || it.jlptLevel,
-            word: it.word || it.expression || it.text || it.surface,
-            rank: it.rank || it.frequencyRank,
-          })).filter((it: any) => (kind === 'jlpt' ? it.expression && it.level : it.word && it.rank));
+          items = rawItems
+            .map((it: any) => ({
+              expression: it.expression || it.word || it.text || it.surface,
+              reading: it.reading || it.kana,
+              level: it.level || it.jlptLevel,
+            }))
+            .filter((it: any) => it.expression && it.level);
         }
 
         const total = items.length;
@@ -798,7 +1122,7 @@ self.addEventListener('message', async (e: MessageEvent) => {
 
         self.postMessage({
           type: 'status',
-          message: `Applying ${total.toLocaleString()} ${kind.toUpperCase()} overlay entries...`,
+          message: `Applying ${total.toLocaleString()} JLPT overlay entries...`,
         });
 
         const BATCH_SIZE = 500;
@@ -812,86 +1136,47 @@ self.addEventListener('message', async (e: MessageEvent) => {
 
           const chunk = items.slice(i, i + BATCH_SIZE);
           for (const item of chunk) {
-            if (kind === 'jlpt') {
-              const expr = item.expression;
-              const reading = item.reading;
-              const lvl = item.level;
+            const expr = item.expression;
+            const reading = item.reading;
+            const lvl = item.level;
 
-              // Match by kanji form
-              const surfaceMatches = await workerDb.jmdictEntries.where('forms').equals(expr).toArray();
-              const langMatches = surfaceMatches.filter((e) => !e.languageCode || e.languageCode === languageCode);
+            // Match by kanji form
+            const surfaceMatches = await workerDb.jmdictEntries.where('forms').equals(expr).toArray();
+            const langMatches = surfaceMatches.filter((e) => !e.languageCode || e.languageCode === languageCode);
 
-              let targetEntries: JmdictEntryItem[] = [];
+            let targetEntries: JmdictEntryItem[] = [];
 
-              if (langMatches.length === 0) {
-                unmatchedCount++;
-                if (unmatchedList.length < 50) {
-                  unmatchedList.push({ word: expr, reading, level: lvl });
-                }
-              } else if (reading && reading !== expr) {
-                // Match by kanji form + reading
-                const readingMatches = langMatches.filter((e) =>
-                  (e.kana && e.kana.some((k) => k.text === reading)) ||
-                  (e.forms && e.forms.includes(reading))
-                );
-                if (readingMatches.length > 0) {
-                  targetEntries = readingMatches;
-                } else {
-                  // Falling back to kanji form alone
-                  targetEntries = langMatches;
-                }
-              } else {
-                targetEntries = langMatches;
+            if (langMatches.length === 0) {
+              unmatchedCount++;
+              if (unmatchedList.length < 50) {
+                unmatchedList.push({ word: expr, reading, level: lvl });
               }
+            } else if (reading && reading !== expr) {
+              const readingMatches = langMatches.filter((e) =>
+                (e.kana && e.kana.some((k) => k.text === reading)) ||
+                (e.forms && e.forms.includes(reading))
+              );
+              targetEntries = readingMatches.length > 0 ? readingMatches : langMatches;
+            } else {
+              targetEntries = langMatches;
+            }
 
-              if (targetEntries.length === 1) {
-                matchedCount++;
-              } else if (targetEntries.length > 1) {
-                ambiguousCount++;
-                if (ambiguousList.length < 50) {
-                  ambiguousList.push({ word: expr, reading, level: lvl, matchCount: targetEntries.length });
-                }
+            if (targetEntries.length === 1) {
+              matchedCount++;
+            } else if (targetEntries.length > 1) {
+              ambiguousCount++;
+              if (ambiguousList.length < 50) {
+                ambiguousList.push({ word: expr, reading, level: lvl, matchCount: targetEntries.length });
               }
+            }
 
-              for (const entry of targetEntries) {
-                entry.importIds = Array.from(new Set([...(entry.importIds || []), importId]));
-                entry.kinds = Array.from(new Set([...(entry.kinds || []), 'jlpt']));
-                entry.overlayData = entry.overlayData || {};
-                entry.overlayData[importId] = { jlptLevel: lvl };
-                entry.jlptLevel = lvl;
-                await workerDb.jmdictEntries.put(entry);
-              }
-            } else if (kind === 'frequency') {
-              const word = item.word;
-              const rank = item.rank;
-
-              const surfaceMatches = await workerDb.jmdictEntries.where('forms').equals(word).toArray();
-              const langMatches = surfaceMatches.filter((e) => !e.languageCode || e.languageCode === languageCode);
-
-              if (langMatches.length === 0) {
-                unmatchedCount++;
-                if (unmatchedList.length < 50) {
-                  unmatchedList.push({ word, rank });
-                }
-              } else if (langMatches.length === 1) {
-                matchedCount++;
-              } else {
-                ambiguousCount++;
-                if (ambiguousList.length < 50) {
-                  ambiguousList.push({ word, rank, matchCount: langMatches.length });
-                }
-              }
-
-              const band = deriveBandFromRank(rank);
-              for (const entry of langMatches) {
-                entry.importIds = Array.from(new Set([...(entry.importIds || []), importId]));
-                entry.kinds = Array.from(new Set([...(entry.kinds || []), 'frequency']));
-                entry.overlayData = entry.overlayData || {};
-                entry.overlayData[importId] = { frequencyRank: rank };
-                entry.frequencyRank = rank;
-                entry.frequencyBand = band;
-                await workerDb.jmdictEntries.put(entry);
-              }
+            for (const entry of targetEntries) {
+              entry.importIds = Array.from(new Set([...(entry.importIds || []), importId]));
+              entry.kinds = Array.from(new Set([...(entry.kinds || []), 'jlpt']));
+              entry.overlayData = entry.overlayData || {};
+              entry.overlayData[importId] = { jlptLevel: lvl };
+              entry.jlptLevel = lvl;
+              await workerDb.jmdictEntries.put(entry);
             }
           }
 
@@ -900,7 +1185,6 @@ self.addEventListener('message', async (e: MessageEvent) => {
           self.postMessage({ type: 'progress', processed, total, percent });
         }
 
-        // Save import record
         await workerDb.imports.put({
           importId,
           languageCode,
@@ -910,7 +1194,7 @@ self.addEventListener('message', async (e: MessageEvent) => {
           fingerprint,
           date: Date.now(),
           entryCount: total,
-          version: parsed?.version || '1.0',
+          version: (parsed && !Array.isArray(parsed) && parsed.version) || '1.0',
         });
 
         self.postMessage({
@@ -923,7 +1207,7 @@ self.addEventListener('message', async (e: MessageEvent) => {
           ambiguousCount,
           unmatchedSample: unmatchedList,
           ambiguousSample: ambiguousList,
-          version: parsed?.version || '1.0',
+          version: (parsed && !Array.isArray(parsed) && parsed.version) || '1.0',
           sizeBytes,
           kind,
           languageCode,
@@ -931,23 +1215,152 @@ self.addEventListener('message', async (e: MessageEvent) => {
         return;
       }
 
-      // Standard dictionary, names, or kanji entries
-      const rawWords = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed.words)
-        ? parsed.words
-        : Array.isArray(parsed.entries)
-        ? parsed.entries
-        : null;
+      // Standard dictionary, names, sentences, or kanji entries
+      let preparedEntries: JmdictEntryItem[] = [];
+      let rawFormsObject: Record<string, unknown> | null = null;
+      let parsedVersion = '1.0';
 
-      if (!rawWords || rawWords.length === 0) {
-        throw new Error('Invalid format: expected array of words/entries');
+      if (isCsv) {
+        if (kind === 'sentences') {
+          const table = parseDelimitedPackTable(text, effectiveFileName, 'examples');
+          const exRows = extractExampleRowsFromTable(table);
+          preparedEntries = exRows.map((ex, idx) => {
+            const linkedTerms = [ex.sentence, ...(ex.word ? [ex.word] : []), ...(ex.reading ? [ex.reading] : [])];
+            return {
+              id: `${languageCode}-${importId}-${idx}`,
+              languageCode,
+              forms: collectNormalizedForms(linkedTerms, languageCode),
+              kanji: [{ text: normalizeExactSpelling(ex.sentence) }],
+              kana: ex.reading ? [{ text: normalizeExactSpelling(ex.reading) }] : [],
+              senses: [{ partsOfSpeech: ['Example'], glosses: [ex.translation] }],
+              primaryWord: normalizeExactSpelling(ex.sentence),
+              primaryReading: ex.reading ? normalizeExactSpelling(ex.reading) : '',
+              priorityScore: 10,
+              priorityTags: [],
+              importIds: [importId],
+              kinds: ['sentences'],
+            };
+          });
+        } else {
+          const table = parseDelimitedPackTable(text, effectiveFileName, 'common-dict');
+          const dictRows = extractDictRowsFromTable(table);
+          for (let i = 0; i < dictRows.length; i++) {
+            const r = dictRows[i];
+            const entry = transformGeneralWord(
+              {
+                word: r.word,
+                readings: r.readings,
+                meanings: r.meanings,
+                partsOfSpeech: r.partsOfSpeech,
+                level: r.level,
+                frequencyRank: r.frequencyRank,
+              },
+              i,
+              kind,
+              languageCode,
+              importId
+            );
+            if (entry) preparedEntries.push(entry);
+          }
+        }
+
+        if (preparedEntries.length === 0) {
+          throw new PackLoadError({
+            packTitle: effectiveFileName,
+            filePath: url || effectiveFileName,
+            httpStatus: fetchedHttpStatus,
+            detectedFormat: detectedLabel,
+            reason:
+              kind === 'sentences'
+                ? 'No valid example rows found (expected sentence and translation columns).'
+                : 'No valid dictionary rows found (expected word, reading (optional), meaning, pos (optional), level (optional) columns).',
+          });
+        }
+      } else {
+        if (!parsed || typeof parsed !== 'object') {
+          throw new PackLoadError({
+            packTitle: effectiveFileName,
+            filePath: url || effectiveFileName,
+            httpStatus: fetchedHttpStatus,
+            detectedFormat: detectedLabel,
+            reason: `Expected JSON object or array of words/entries (detected format: ${detectedLabel}).`,
+          });
+        }
+
+        const isJmdictObject = !Array.isArray(parsed) && Array.isArray(parsed.words);
+        parsedVersion =
+          (!Array.isArray(parsed) && (parsed.version || parsed.dictDate)) || '1.0';
+        if (!Array.isArray(parsed) && parsed.forms && typeof parsed.forms === 'object' && !Array.isArray(parsed.forms)) {
+          rawFormsObject = parsed.forms as Record<string, unknown>;
+        }
+
+        let rawWords: any[] | null = null;
+        if (Array.isArray(parsed)) {
+          rawWords = parsed;
+        } else if (isJmdictObject) {
+          rawWords = parsed.words;
+        } else if (Array.isArray(parsed.entries)) {
+          rawWords = parsed.entries;
+        } else if (Array.isArray(parsed.items)) {
+          rawWords = parsed.items;
+        } else if (Array.isArray(parsed.kanji) || Array.isArray(parsed.kana) || Array.isArray(parsed.sense)) {
+          rawWords = [parsed];
+        } else {
+          // Plain object map { word: definition | { meanings, readings } }
+          const mapped: any[] = [];
+          for (const [k, v] of Object.entries(parsed)) {
+            if (['version', 'dictDate', 'manifestVersion', 'languages', 'kind', 'forms'].includes(k)) {
+              continue;
+            }
+            if (typeof v === 'string') {
+              mapped.push({ word: k, meanings: [v] });
+            } else if (v && typeof v === 'object') {
+              mapped.push({ word: k, ...v });
+            }
+          }
+          if (mapped.length > 0) {
+            rawWords = mapped;
+          }
+        }
+
+        if (!rawWords || rawWords.length === 0) {
+          throw new PackLoadError({
+            packTitle: effectiveFileName,
+            filePath: url || effectiveFileName,
+            httpStatus: fetchedHttpStatus,
+            detectedFormat: detectedLabel,
+            reason: `Invalid format in "${effectiveFileName}" (detected format: ${detectedLabel}): expected array of words/entries.`,
+          });
+        }
+
+        for (let i = 0; i < rawWords.length; i++) {
+          const raw = rawWords[i];
+          if (!raw || typeof raw !== 'object') continue;
+          const isJmdictItem =
+            Array.isArray(raw.kanji) || Array.isArray(raw.kana) || Array.isArray(raw.sense);
+          if (isJmdictItem) {
+            preparedEntries.push(transformWord(raw, i, kind, languageCode, importId));
+          } else {
+            const gen = transformGeneralWord(raw, i, kind, languageCode, importId);
+            if (gen) preparedEntries.push(gen);
+          }
+        }
+
+        if (preparedEntries.length === 0) {
+          throw new PackLoadError({
+            packTitle: effectiveFileName,
+            filePath: url || effectiveFileName,
+            httpStatus: fetchedHttpStatus,
+            detectedFormat: detectedLabel,
+            reason: `No valid dictionary entries extracted from "${effectiveFileName}" (detected format: ${detectedLabel}).`,
+          });
+        }
       }
 
-      const total = rawWords.length;
+      const total = preparedEntries.length;
       self.postMessage({
         type: 'status',
-        message: `Found ${total.toLocaleString()} entries. Upserting into local database...`,
+        message: `Found ${total.toLocaleString()} entries (${detectedLabel}). Upserting into local database...`,
       });
 
       const BATCH_SIZE = 1000;
@@ -959,28 +1372,21 @@ self.addEventListener('message', async (e: MessageEvent) => {
           return;
         }
 
-        const chunkSlice = rawWords.slice(i, i + BATCH_SIZE);
+        const chunkSlice = preparedEntries.slice(i, i + BATCH_SIZE);
+        const existingRows = await workerDb.jmdictEntries.bulkGet(chunkSlice.map((e) => e.id));
         const batch: JmdictEntryItem[] = [];
 
         for (let idx = 0; idx < chunkSlice.length; idx++) {
-          const raw = chunkSlice[idx];
-          const newEntry = transformWord(raw, i + idx, kind, languageCode);
+          const newEntry = chunkSlice[idx];
+          const existing = existingRows[idx];
 
-          // Check if this entry already exists to merge by upsert (Requirement 3)
-          const existing = await workerDb.jmdictEntries.get(newEntry.id);
-
-          if (existing) {
-            // Merge importIds without duplicates
+          if (existing && existing.languageCode === languageCode) {
             existing.importIds = Array.from(
               new Set([...(existing.importIds || []), importId])
             );
-            // Merge kinds
             existing.kinds = Array.from(new Set([...(existing.kinds || []), kind]));
-
-            // Merge forms
             existing.forms = Array.from(new Set([...existing.forms, ...newEntry.forms]));
 
-            // Merge unique kanji & kana
             const seenKanji = new Set(existing.kanji.map((k) => k.text));
             for (const k of newEntry.kanji) {
               if (!seenKanji.has(k.text)) existing.kanji.push(k);
@@ -991,10 +1397,8 @@ self.addEventListener('message', async (e: MessageEvent) => {
               if (!seenKana.has(k.text)) existing.kana.push(k);
             }
 
-            // Merge senses
             existing.senses = [...existing.senses, ...newEntry.senses];
             existing.priorityScore = Math.max(existing.priorityScore, newEntry.priorityScore);
-
             batch.push(existing);
           } else {
             newEntry.importIds = [importId];
@@ -1015,8 +1419,26 @@ self.addEventListener('message', async (e: MessageEvent) => {
           percent,
         });
 
-        // Yield slightly
         await new Promise((r) => setTimeout(r, 0));
+      }
+
+      if (rawFormsObject) {
+        const formRows: PackFormItem[] = [];
+        for (const [k, v] of Object.entries(rawFormsObject)) {
+          const normKey = normalizeLookupKey(k, languageCode);
+          if (!normKey) continue;
+          const lemmas = Array.isArray(v)
+            ? v.map((x) => normalizeExactSpelling(String(x))).filter(Boolean)
+            : typeof v === 'string'
+            ? v.split(/[;|]/).map((x) => normalizeExactSpelling(x)).filter(Boolean)
+            : [];
+          if (lemmas.length > 0) {
+            formRows.push({ languageCode, form: normKey, lemmas });
+          }
+        }
+        for (let i = 0; i < formRows.length; i += 2000) {
+          await workerDb.packForms.bulkPut(formRows.slice(i, i + 2000));
+        }
       }
 
       // Save import record in imports table (Requirement 1)
@@ -1029,7 +1451,7 @@ self.addEventListener('message', async (e: MessageEvent) => {
         fingerprint,
         date: Date.now(),
         entryCount: total,
-        version: parsed.version || parsed.dictDate || '1.0',
+        version: parsedVersion,
         hasNonEnglishGlosses: hasNonEnglishFound,
       };
       await workerDb.imports.put(importRecord);

@@ -474,13 +474,13 @@ async function runTests() {
     }
     assert.equal(strictErrored, true);
 
-    // Developer sub-pack toggle
-    await toggleLanguageSubpack('zh', 'zh-freq-hsk', 'remove');
-    const afterSubRemove = await getInstalledPacksMap();
-    assert.equal(afterSubRemove.zh?.subpacks?.includes('zh-freq-hsk'), false);
-    await toggleLanguageSubpack('zh', 'zh-freq-hsk', 'add');
+    // Developer sub-pack toggle (Japanese keeps built-in assetsManifest)
+    await toggleLanguageSubpack('ja', 'tatoeba-sentences', 'add');
     const afterSubAdd = await getInstalledPacksMap();
-    assert.equal(afterSubAdd.zh?.subpacks?.includes('zh-freq-hsk'), true);
+    assert.equal(afterSubAdd.ja?.subpacks?.includes('tatoeba-sentences'), true);
+    await toggleLanguageSubpack('ja', 'tatoeba-sentences', 'remove');
+    const afterSubRemove = await getInstalledPacksMap();
+    assert.equal(afterSubRemove.ja?.subpacks?.includes('tatoeba-sentences'), false);
   } finally {
     globalThis.fetch = originalFetch;
   }

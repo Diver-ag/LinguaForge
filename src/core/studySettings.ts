@@ -55,14 +55,19 @@ export const STUDY_SETTINGS_KEY = 'studySettings';
 export const DEVELOPER_SETTINGS_KEY = 'developerSettings';
 export const DEMO_SYNTHETIC_META_KEY = 'demoSyntheticMeta';
 
+export const DEFAULT_HOSTED_MANIFEST_URL =
+  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.2/manifest.json';
+
 export interface DeveloperSettings {
   showDeveloperTools: boolean;
   includeDemoData: boolean;
+  hostedManifestUrl: string;
 }
 
 export const DEFAULT_DEVELOPER_SETTINGS: DeveloperSettings = {
   showDeveloperTools: false,
   includeDemoData: false,
+  hostedManifestUrl: DEFAULT_HOSTED_MANIFEST_URL,
 };
 
 export function normalizeStudySettings(raw?: Partial<StudySettings> | null): StudySettings {
@@ -134,9 +139,14 @@ export async function getDeveloperSettings(): Promise<DeveloperSettings> {
   try {
     const item = await db.settings.get(DEVELOPER_SETTINGS_KEY);
     const val = item?.value || {};
+    const rawUrl =
+      typeof val.hostedManifestUrl === 'string' && val.hostedManifestUrl.trim()
+        ? val.hostedManifestUrl.trim()
+        : DEFAULT_HOSTED_MANIFEST_URL;
     return {
       showDeveloperTools: Boolean(val.showDeveloperTools),
       includeDemoData: Boolean(val.includeDemoData),
+      hostedManifestUrl: rawUrl,
     };
   } catch {
     return { ...DEFAULT_DEVELOPER_SETTINGS };
@@ -147,6 +157,10 @@ export async function saveDeveloperSettings(
   patch: Partial<DeveloperSettings>
 ): Promise<DeveloperSettings> {
   const current = await getDeveloperSettings();
+  const nextUrl =
+    patch.hostedManifestUrl !== undefined
+      ? patch.hostedManifestUrl.trim() || DEFAULT_HOSTED_MANIFEST_URL
+      : current.hostedManifestUrl || DEFAULT_HOSTED_MANIFEST_URL;
   const next: DeveloperSettings = {
     showDeveloperTools:
       patch.showDeveloperTools !== undefined
@@ -156,6 +170,7 @@ export async function saveDeveloperSettings(
       patch.includeDemoData !== undefined
         ? Boolean(patch.includeDemoData)
         : current.includeDemoData,
+    hostedManifestUrl: nextUrl,
   };
   await db.settings.put({ key: DEVELOPER_SETTINGS_KEY, value: next });
   invalidateStatsCache();

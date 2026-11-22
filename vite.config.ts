@@ -132,7 +132,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,gz,dat,wasm}'],
-          globIgnores: ['packs/**', '**/packs/**', '**/*.map'],
+          globIgnores: ['packs/**', '**/packs/**', 'bundled-packs.json', '**/*.map'],
           navigateFallbackDenylist: [/^\/packs\//],
           maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
           cleanupOutdatedCaches: true,
@@ -140,7 +140,12 @@ export default defineConfig(() => {
           skipWaiting: false,
           runtimeCaching: [
             {
-              urlPattern: ({ url }) => url.pathname.startsWith('/packs/'),
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/packs/') ||
+                url.hostname.includes('jsdelivr.net') ||
+                url.hostname.includes('githubusercontent.com') ||
+                /\.(csv|tsv|gz|zip)$/i.test(url.pathname) ||
+                url.pathname.endsWith('/manifest.json'),
               handler: 'NetworkOnly',
             },
             {

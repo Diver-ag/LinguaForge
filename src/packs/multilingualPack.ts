@@ -12,8 +12,13 @@ import {
   type PackAssetManifestItem,
   type Token,
 } from '../core/languagePack';
-import { db, type JmdictEntryItem } from '../db/db';
-import { deriveFrequencyInfo } from './japanese/jmdictFrequency';
+import { db, lookupFrequencyRank, type JmdictEntryItem } from '../db/db';
+import { deriveBandFromRank, deriveFrequencyInfo } from './japanese/jmdictFrequency';
+import {
+  collectNormalizedForms,
+  normalizeExactSpelling,
+  normalizeLookupKey,
+} from '../core/textNormalize';
 import { STARTER_LEXICONS, type StarterLexiconEntry } from './starterData';
 
 export const CEFR_LEVEL_SYSTEM: DifficultyLevelSystem = {
@@ -1508,14 +1513,14 @@ export function explainMultilingualInflection(
     }
   }
 
-  if (clean.toLowerCase() === lemma.toLowerCase()) {
+  if (normalizeLookupKey(clean, langId) === normalizeLookupKey(lemma, langId)) {
     return {};
   }
 
   if (langId === 'tr') {
     const analyses = generateTurkishAnalyses(clean);
     const matched =
-      analyses.find((a) => a.lemma.toLocaleLowerCase('tr-TR') === lemma.toLocaleLowerCase('tr-TR')) ||
+      analyses.find((a) => normalizeLookupKey(a.lemma, 'tr') === normalizeLookupKey(lemma, 'tr')) ||
       analyses[0];
     if (matched && matched.steps.length > 0) {
       const combinedSuffix = matched.steps.map((s) => s.suffix).join('');
@@ -1560,19 +1565,28 @@ export function generateLookupCandidates(langId: string, word: string, lemma?: s
   const inputs = [word, lemma].filter((v): v is string => Boolean(v && v.trim()));
 
   for (const input of inputs) {
-    const clean = input.trim();
+    const clean = normalizeExactSpelling(input);
     if (isBareElisionPrefix(langId, clean)) continue;
-    candidates.add(clean);
-    candidates.add(clean.toLowerCase());
+    for (const f of collectNormalizedForms([clean], langId)) {
+      candidates.add(f);
+    }
 
     if (langId === 'de') {
-      for (const c of generateGermanCandidates(clean)) candidates.add(c);
+      for (const c of generateGermanCandidates(clean)) {
+        for (const f of collectNormalizedForms([c], langId)) candidates.add(f);
+      }
     } else if (langId === 'es' || langId === 'fr' || langId === 'it' || langId === 'pt' || langId === 'nl') {
-      for (const c of generateRomanceOrDutchCandidates(langId, clean)) candidates.add(c);
+      for (const c of generateRomanceOrDutchCandidates(langId, clean)) {
+        for (const f of collectNormalizedForms([c], langId)) candidates.add(f);
+      }
     } else if (langId === 'tr') {
-      for (const c of generateTurkishCandidates(clean)) candidates.add(c);
+      for (const c of generateTurkishCandidates(clean)) {
+        for (const f of collectNormalizedForms([c], langId)) candidates.add(f);
+      }
     } else if (langId === 'ko') {
-      for (const c of generateKoreanCandidates(clean)) candidates.add(c);
+      for (const c of generateKoreanCandidates(clean)) {
+        for (const f of collectNormalizedForms([c], langId)) candidates.add(f);
+      }
     }
   }
 
@@ -1597,16 +1611,16 @@ function getStarterIndex(langId: string): StarterIndex {
     const aliasMap = new Map<string, StarterLexiconEntry[]>();
     const list = STARTER_LEXICONS[langId] || [];
     for (const entry of list) {
-      const w = entry.word.trim();
+      const w = normalizeExactSpelling(entry.word);
       if (w) {
-        if (!exactMap.has(w)) exactMap.set(w, entry);
-        const wLower = w.toLowerCase();
-        if (!exactMap.has(wLower)) exactMap.set(wLower, entry);
+        for (const k of collectNormalizedForms([w], langId)) {
+          if (!exactMap.has(k)) exactMap.set(k, entry);
+        }
       }
       for (const a of entry.aliases || []) {
-        const cleanAlias = a.trim();
+        const cleanAlias = normalizeExactSpelling(a);
         if (!cleanAlias) continue;
-        for (const k of [cleanAlias, cleanAlias.toLowerCase()]) {
+        for (const k of collectNormalizedForms([cleanAlias], langId)) {
           const arr = aliasMap.get(k) || [];
           if (!arr.includes(entry)) arr.push(entry);
           aliasMap.set(k, arr);
@@ -1620,24 +1634,25 @@ function getStarterIndex(langId: string): StarterIndex {
 }
 
 export function findStarterEntry(langId: string, word: string, lemma?: string): StarterLexiconEntry | null {
-  const cleanWord = word.trim();
+  const cleanWord = normalizeExactSpelling(word);
   if (!cleanWord || isBareElisionPrefix(langId, cleanWord)) return null;
 
   const { exactMap, aliasMap } = getStarterIndex(langId);
-  const lower = cleanWord.toLowerCase();
+  const norm = normalizeLookupKey(cleanWord, langId);
 
   // Tier 1: exact match
-  const exact = exactMap.get(cleanWord) || exactMap.get(lower);
+  const exact = exactMap.get(cleanWord) || exactMap.get(norm);
   if (exact) return exact;
 
   // Tier 2: starter alias/form match
-  const aliasHits = aliasMap.get(cleanWord) || aliasMap.get(lower);
+  const aliasHits = aliasMap.get(cleanWord) || aliasMap.get(norm);
   if (aliasHits && aliasHits.length > 0) return aliasHits[0];
 
   // Tier 3: language-specific morphological candidates
   const candidates = generateLookupCandidates(langId, cleanWord, lemma);
   for (const c of candidates) {
-    const hit = exactMap.get(c) || exactMap.get(c.toLowerCase()) || aliasMap.get(c)?.[0];
+    const cNorm = normalizeLookupKey(c, langId);
+    const hit = exactMap.get(c) || exactMap.get(cNorm) || aliasMap.get(c)?.[0] || aliasMap.get(cNorm)?.[0];
     if (hit) return hit;
   }
   return null;
@@ -1655,7 +1670,10 @@ function dbEntryToDictionaryEntry(langId: string, row: JmdictEntryItem): Diction
   const partsOfSpeech = Array.from(
     new Set(row.senses?.flatMap((s) => s.partsOfSpeech || []) || [])
   );
-  const freqInfo = deriveFrequencyInfo(row.priorityTags || [], row.frequencyRank);
+  const hasFreq = Boolean(
+    (row.frequencyRank && row.frequencyRank > 0) || (row.priorityTags && row.priorityTags.length > 0)
+  );
+  const freqInfo = hasFreq ? deriveFrequencyInfo(row.priorityTags || [], row.frequencyRank) : null;
   const pySegs =
     langId === 'zh' ? buildMandarinPinyinSegments(row.primaryWord).furiganaSegments : undefined;
 
@@ -1664,10 +1682,10 @@ function dbEntryToDictionaryEntry(langId: string, row: JmdictEntryItem): Diction
     word: row.primaryWord,
     readings,
     meanings,
-    partsOfSpeech: partsOfSpeech.length > 0 ? partsOfSpeech : ['Word'],
+    partsOfSpeech: partsOfSpeech.length > 0 ? partsOfSpeech : [],
     level: row.jlptLevel || mapFrequencyRankToLevel(langId, row.frequencyRank),
     frequencyRank: row.frequencyRank,
-    frequencyBand: row.frequencyBand || freqInfo.frequencyBand,
+    frequencyBand: row.frequencyBand || freqInfo?.frequencyBand,
     furiganaSegments: pySegs,
     isSampleFallback: row.importIds?.some((id) => id.startsWith('starter-')) ?? false,
     sourceKind: 'dictionary',
@@ -1676,7 +1694,8 @@ function dbEntryToDictionaryEntry(langId: string, row: JmdictEntryItem): Diction
 }
 
 function starterEntryToDictionaryEntry(langId: string, entry: StarterLexiconEntry): DictionaryEntry {
-  const freqInfo = deriveFrequencyInfo([], entry.frequencyRank);
+  const hasFreq = Boolean(entry.frequencyRank && entry.frequencyRank > 0);
+  const freqInfo = hasFreq ? deriveFrequencyInfo([], entry.frequencyRank) : null;
   const pyInfo =
     langId === 'zh' ? buildMandarinPinyinSegments(entry.word) : { reading: '', furiganaSegments: undefined };
 
@@ -1695,7 +1714,7 @@ function starterEntryToDictionaryEntry(langId: string, entry: StarterLexiconEntr
     partsOfSpeech: entry.partsOfSpeech,
     level: entry.level || mapFrequencyRankToLevel(langId, entry.frequencyRank),
     frequencyRank: entry.frequencyRank,
-    frequencyBand: freqInfo.frequencyBand,
+    frequencyBand: freqInfo?.frequencyBand,
     furiganaSegments: pyInfo.furiganaSegments,
     examples: entry.examples,
     isSampleFallback: true,
@@ -1703,9 +1722,47 @@ function starterEntryToDictionaryEntry(langId: string, entry: StarterLexiconEntr
   };
 }
 
+async function attachStandaloneFrequency(
+  langId: string,
+  entry: DictionaryEntry,
+  extraTerms: string[] = []
+): Promise<DictionaryEntry> {
+  const applyRank = (e: DictionaryEntry, rank: number): DictionaryEntry => {
+    if (!rank || rank <= 0) return e;
+    if (e.frequencyRank && e.frequencyRank > 0 && e.frequencyRank <= rank) {
+      return e.frequencyBand ? e : { ...e, frequencyBand: deriveBandFromRank(e.frequencyRank) };
+    }
+    return {
+      ...e,
+      frequencyRank: rank,
+      frequencyBand: deriveBandFromRank(rank),
+      level: e.level || mapFrequencyRankToLevel(langId, rank),
+    };
+  };
+
+  try {
+    const terms = Array.from(
+      new Set([entry.word, ...extraTerms, ...(entry.readings || [])].filter(Boolean))
+    );
+    const freqRow = await lookupFrequencyRank(langId, terms);
+    if (!freqRow || !freqRow.rank || freqRow.rank <= 0) {
+      return entry;
+    }
+    const updatedPrimary = applyRank(entry, freqRow.rank);
+    if (updatedPrimary.allEntries && updatedPrimary.allEntries.length > 0) {
+      updatedPrimary.allEntries = updatedPrimary.allEntries.map((sub) =>
+        applyRank(sub, freqRow.rank)
+      );
+    }
+    return updatedPrimary;
+  } catch {
+    return entry;
+  }
+}
+
 async function findExactDbEntries(langId: string, terms: string[]): Promise<JmdictEntryItem[]> {
   if (terms.length === 0) return [];
-  const uniq = Array.from(new Set(terms.flatMap((t) => [t, t.toLowerCase()]).filter(Boolean)));
+  const uniq = collectNormalizedForms(terms, langId);
   if (uniq.length === 0) return [];
   try {
     const raw = await db.jmdictEntries
@@ -1713,10 +1770,12 @@ async function findExactDbEntries(langId: string, terms: string[]): Promise<Jmdi
       .anyOf(uniq)
       .filter((r) => r.languageCode === langId && !r.kinds?.includes('sentences'))
       .toArray();
-    const targetLowerSet = new Set(uniq.map((u) => u.toLowerCase()));
+    const targetNormSet = new Set(
+      terms.map((u) => normalizeLookupKey(u, langId)).filter(Boolean)
+    );
     return raw.filter((r) => {
-      if (targetLowerSet.has(r.primaryWord.toLowerCase())) return true;
-      return (r.kanji || []).some((k) => targetLowerSet.has(k.text.toLowerCase()));
+      if (targetNormSet.has(normalizeLookupKey(r.primaryWord, langId))) return true;
+      return (r.kanji || []).some((k) => targetNormSet.has(normalizeLookupKey(k.text, langId)));
     });
   } catch {
     return [];
@@ -1724,7 +1783,7 @@ async function findExactDbEntries(langId: string, terms: string[]): Promise<Jmdi
 }
 
 async function findDbExamplesForTerms(langId: string, terms: string[]): Promise<ExampleSentence[]> {
-  const uniq = Array.from(new Set(terms.flatMap((t) => [t.trim(), t.trim().toLowerCase()]).filter(Boolean)));
+  const uniq = collectNormalizedForms(terms, langId);
   if (uniq.length === 0) return [];
   try {
     const rows = await db.jmdictEntries
@@ -1776,7 +1835,7 @@ async function resolveLemmaEntries(
   const dbMatches = await findExactDbEntries(langId, lemmas);
   dbMatches.sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0));
   for (const m of dbMatches) {
-    const key = m.primaryWord.toLowerCase();
+    const key = normalizeLookupKey(m.primaryWord, langId);
     if (!seenWords.has(key)) {
       seenWords.add(key);
       out.push(dbEntryToDictionaryEntry(langId, m));
@@ -1785,11 +1844,11 @@ async function resolveLemmaEntries(
 
   const { exactMap } = getStarterIndex(langId);
   for (const l of lemmas) {
-    const key = l.toLowerCase();
+    const key = normalizeLookupKey(l, langId);
     if (seenWords.has(key)) continue;
-    const starter = exactMap.get(l) || exactMap.get(key);
+    const starter = exactMap.get(normalizeExactSpelling(l)) || exactMap.get(key);
     if (starter) {
-      seenWords.add(starter.word.toLowerCase());
+      seenWords.add(normalizeLookupKey(starter.word, langId));
       out.push(starterEntryToDictionaryEntry(langId, starter));
     }
   }
@@ -1849,9 +1908,22 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
     },
 
     async lookup(word: string, lemma?: string): Promise<DictionaryEntry | null> {
-      const clean = word.trim();
-      if (!clean || isBareElisionPrefix(config.id, clean)) {
-        return null;
+      const clean = normalizeExactSpelling(word);
+      if (!clean) return null;
+
+      // For bare French/Italian elision prefixes (e.g. "l'"), NEVER trigger built-in/starter fallback
+      // unless the user explicitly imported an exact entry for it in IndexedDB.
+      if (isBareElisionPrefix(config.id, clean)) {
+        const exactDbElision = await findExactDbEntries(config.id, [clean]);
+        if (exactDbElision.length === 0) {
+          return null;
+        }
+        exactDbElision.sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0));
+        const primary = dbEntryToDictionaryEntry(config.id, exactDbElision[0]);
+        const allEntries = exactDbElision.map((m) => dbEntryToDictionaryEntry(config.id, m));
+        const dbExamples = await findDbExamplesForTerms(config.id, [clean, primary.word]);
+        const withExamples = attachExamplesToEntry({ ...primary, allEntries }, dbExamples);
+        return await attachStandaloneFrequency(config.id, withExamples, [clean]);
       }
 
       // Protect Mandarin standalone attributive particle 的
@@ -1870,26 +1942,23 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
         };
       }
 
-      const lower = clean.toLowerCase();
+      const norm = normalizeLookupKey(clean, config.id);
       const { exactMap, aliasMap } = getStarterIndex(config.id);
 
       // -----------------------------------------------------------------
       // Tier 1: Exact Dictionary Entry Match (IndexedDB + Starter)
       // -----------------------------------------------------------------
-      const exactTerms = lemma && lemma.trim() && lemma.trim().toLowerCase() !== lower
-        ? [clean]
-        : [clean];
-      const exactDbMatches = await findExactDbEntries(config.id, exactTerms);
+      const exactDbMatches = await findExactDbEntries(config.id, [clean]);
       exactDbMatches.sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0));
 
-      const exactStarter = exactMap.get(clean) || exactMap.get(lower);
+      const exactStarter = exactMap.get(clean) || exactMap.get(norm);
 
       // -----------------------------------------------------------------
       // Tier 2: O(1) Pack `forms` Inflection-to-Lemma Lookup (+ Starter Aliases)
       // -----------------------------------------------------------------
       const formLemmas = new Set<string>();
       try {
-        const formRow = await db.packForms.get([config.id, lower]);
+        const formRow = await db.packForms.get([config.id, norm]);
         if (formRow) {
           for (const l of formRow.lemmas) {
             if (l.trim()) formLemmas.add(l.trim());
@@ -1899,7 +1968,7 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
         // Ignore if packForms unavailable
       }
       // Also check starter aliases for Tier 2
-      for (const sEntry of aliasMap.get(clean) || aliasMap.get(lower) || []) {
+      for (const sEntry of aliasMap.get(clean) || aliasMap.get(norm) || []) {
         formLemmas.add(sEntry.word);
       }
 
@@ -1930,14 +1999,16 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
             ? exactDbMatches.map((m) => dbEntryToDictionaryEntry(config.id, m))
             : [primary];
 
+        const primaryNorm = normalizeLookupKey(primary.word, config.id);
         const distinctLemmas = Array.from(formLemmas).filter(
-          (l) => l.toLowerCase() !== primary.word.toLowerCase()
+          (l) => normalizeLookupKey(l, config.id) !== primaryNorm
         );
         if (distinctLemmas.length > 0) {
           const resolvedFormEntries = await resolveLemmaEntries(config.id, distinctLemmas);
           primary.formOf = distinctLemmas.map((l) => {
+            const lNorm = normalizeLookupKey(l, config.id);
             const matchedEntry =
-              resolvedFormEntries.find((e) => e.word.toLowerCase() === l.toLowerCase()) ||
+              resolvedFormEntries.find((e) => normalizeLookupKey(e.word, config.id) === lNorm) ||
               resolvedFormEntries[0];
             const info = explainMultilingualInflection(
               config.id,
@@ -1954,13 +2025,17 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
         }
 
         const dbExamples = await findDbExamplesForTerms(config.id, [clean, primary.word]);
-        return attachExamplesToEntry(
+        const withExamples = attachExamplesToEntry(
           {
             ...primary,
             allEntries,
           },
           dbExamples
         );
+        return await attachStandaloneFrequency(config.id, withExamples, [
+          clean,
+          ...(lemma ? [lemma] : []),
+        ]);
       }
 
       // If Tier 1 missed, resolve Tier 2 (`forms`) lemmas cleanly!
@@ -1969,7 +2044,7 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
         const resolved = await resolveLemmaEntries(config.id, formLemmaList);
         if (resolved.length > 0) {
           const enrich = (r: DictionaryEntry): DictionaryEntry => {
-            const isInflected = clean.toLowerCase() !== r.word.toLowerCase();
+            const isInflected = norm !== normalizeLookupKey(r.word, config.id);
             const info = isInflected ? explainMultilingualInflection(config.id, clean, r) : {};
             return {
               ...r,
@@ -1983,23 +2058,27 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
           };
           const enriched = resolved.map(enrich);
           const dbExamples = await findDbExamplesForTerms(config.id, [clean, enriched[0].word]);
-          return attachExamplesToEntry(
+          const withExamples = attachExamplesToEntry(
             {
               ...enriched[0],
               allEntries: enriched,
             },
             dbExamples
           );
+          return await attachStandaloneFrequency(config.id, withExamples, [
+            clean,
+            ...(lemma ? [lemma] : []),
+          ]);
         }
       }
 
       // Check passed `lemma` argument directly if provided and distinct
-      if (lemma && lemma.trim() && lemma.trim().toLowerCase() !== lower) {
+      if (lemma && lemma.trim() && normalizeLookupKey(lemma, config.id) !== norm) {
         const lemmaResolved = await resolveLemmaEntries(config.id, [lemma.trim()]);
         if (lemmaResolved.length > 0) {
           const info = explainMultilingualInflection(config.id, clean, lemmaResolved[0]);
           const dbExamples = await findDbExamplesForTerms(config.id, [clean, lemmaResolved[0].word]);
-          return attachExamplesToEntry(
+          const withExamples = attachExamplesToEntry(
             {
               ...lemmaResolved[0],
               conjugatedForm: clean,
@@ -2012,6 +2091,10 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
             },
             dbExamples
           );
+          return await attachStandaloneFrequency(config.id, withExamples, [
+            clean,
+            lemma.trim(),
+          ]);
         }
       }
 
@@ -2019,14 +2102,15 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
       // Tier 3: Conservative Morphological / Vowel-Harmony / Stem Fallback
       // -----------------------------------------------------------------
       const stemCandidates = generateLookupCandidates(config.id, clean, lemma).filter(
-        (c) => c.toLowerCase() !== lower
+        (c) => normalizeLookupKey(c, config.id) !== norm
       );
 
       if (stemCandidates.length > 0) {
+        const stemQueryKeys = collectNormalizedForms(stemCandidates, config.id);
         try {
           const stemMatches = await db.jmdictEntries
             .where('forms')
-            .anyOf(stemCandidates)
+            .anyOf(stemQueryKeys)
             .filter((r) => r.languageCode === config.id && !r.kinds?.includes('sentences'))
             .toArray();
 
@@ -2040,7 +2124,7 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
             });
             const converted = stemMatches.map((m) => {
               const base = dbEntryToDictionaryEntry(config.id, m);
-              const isInflected = clean.toLowerCase() !== m.primaryWord.toLowerCase();
+              const isInflected = norm !== normalizeLookupKey(m.primaryWord, config.id);
               const info = isInflected ? explainMultilingualInflection(config.id, clean, base) : {};
               return {
                 ...base,
@@ -2053,13 +2137,17 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
               };
             });
             const dbExamples = await findDbExamplesForTerms(config.id, [clean, converted[0].word]);
-            return attachExamplesToEntry(
+            const withExamples = attachExamplesToEntry(
               {
                 ...converted[0],
                 allEntries: converted,
               },
               dbExamples
             );
+            return await attachStandaloneFrequency(config.id, withExamples, [
+              clean,
+              ...(lemma ? [lemma] : []),
+            ]);
           }
         } catch {
           // Ignore DB error and check starter
@@ -2068,7 +2156,8 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
         // Starter stem fallback (prefer longest root for Turkish)
         const starterHits: StarterLexiconEntry[] = [];
         for (const c of stemCandidates) {
-          const s = exactMap.get(c) || exactMap.get(c.toLowerCase()) || aliasMap.get(c)?.[0];
+          const cNorm = normalizeLookupKey(c, config.id);
+          const s = exactMap.get(c) || exactMap.get(cNorm) || aliasMap.get(c)?.[0] || aliasMap.get(cNorm)?.[0];
           if (s && !starterHits.includes(s)) starterHits.push(s);
         }
         if (starterHits.length > 0) {
@@ -2076,7 +2165,7 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
             starterHits.sort((a, b) => b.word.length - a.word.length);
           }
           const base = starterEntryToDictionaryEntry(config.id, starterHits[0]);
-          const isInflected = clean.toLowerCase() !== starterHits[0].word.toLowerCase();
+          const isInflected = norm !== normalizeLookupKey(starterHits[0].word, config.id);
           const info = isInflected ? explainMultilingualInflection(config.id, clean, base) : {};
           const primary: DictionaryEntry = {
             ...base,
@@ -2088,7 +2177,11 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
             grammarComponents: info.grammarComponents || base.grammarComponents,
           };
           const dbExamples = await findDbExamplesForTerms(config.id, [clean, primary.word]);
-          return attachExamplesToEntry(primary, dbExamples);
+          const withExamples = attachExamplesToEntry(primary, dbExamples);
+          return await attachStandaloneFrequency(config.id, withExamples, [
+            clean,
+            ...(lemma ? [lemma] : []),
+          ]);
         }
       }
 
@@ -2110,7 +2203,7 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
     },
 
     async searchDictionary(query: string, limit = 20): Promise<DictionaryEntry[]> {
-      const q = query.trim().toLowerCase();
+      const q = normalizeLookupKey(query, config.id);
       if (!q) {
         return starterList.slice(0, limit).map((e) => starterEntryToDictionaryEntry(config.id, e));
       }
@@ -2124,16 +2217,17 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
           .equals(config.id)
           .filter(
             (e) =>
-              e.primaryWord.toLowerCase().includes(q) ||
-              e.forms.some((f) => f.toLowerCase().includes(q)) ||
+              normalizeLookupKey(e.primaryWord, config.id).includes(q) ||
+              e.forms.some((f) => normalizeLookupKey(f, config.id).includes(q)) ||
               e.senses.some((s) => s.glosses.some((g) => g.toLowerCase().includes(q)))
           )
           .limit(limit)
           .toArray();
         for (const m of dbMatches) {
           const item = dbEntryToDictionaryEntry(config.id, m);
-          if (!seen.has(item.word.toLowerCase())) {
-            seen.add(item.word.toLowerCase());
+          const itemNorm = normalizeLookupKey(item.word, config.id);
+          if (!seen.has(itemNorm)) {
+            seen.add(itemNorm);
             results.push(item);
           }
         }
@@ -2143,13 +2237,14 @@ export function createMultilingualLanguagePack(config: MultilingualPackConfig): 
 
       for (const entry of starterList) {
         if (results.length >= limit) break;
-        if (seen.has(entry.word.toLowerCase())) continue;
+        const entryNorm = normalizeLookupKey(entry.word, config.id);
+        if (seen.has(entryNorm)) continue;
         const hit =
-          entry.word.toLowerCase().includes(q) ||
-          (entry.readings || []).some((r) => r.toLowerCase().includes(q)) ||
+          entryNorm.includes(q) ||
+          (entry.readings || []).some((r) => normalizeLookupKey(r, config.id).includes(q)) ||
           entry.meanings.some((m) => m.toLowerCase().includes(q));
         if (hit) {
-          seen.add(entry.word.toLowerCase());
+          seen.add(entryNorm);
           results.push(starterEntryToDictionaryEntry(config.id, entry));
         }
       }

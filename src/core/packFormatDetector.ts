@@ -204,10 +204,12 @@ export function detectTextContentFormat(rawText: string): {
     return { format: 'json' };
   }
 
-  // 3. Delimited CSV/TSV based on first line delimiters (comma, tab, semicolon)
+  // 3. Delimited CSV/TSV based on initial lines containing delimiters (comma, tab, semicolon)
   const firstLines = getFirstNonEmptyLines(trimmed, 5);
-  const firstLine = firstLines[0] || '';
-  if (firstLine.includes(',') || firstLine.includes('\t') || firstLine.includes(';')) {
+  const hasDelimInHeaderArea = firstLines
+    .slice(0, 4)
+    .some((l) => l.includes(',') || l.includes('\t') || l.includes(';'));
+  if (hasDelimInHeaderArea) {
     const delim = detectTabularDelimiter(trimmed);
     return {
       format: delim === '\t' ? 'tsv' : 'csv',

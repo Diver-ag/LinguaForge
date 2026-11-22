@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import { deriveFrequencyInfo } from '../packs/japanese/jmdictFrequency';
+import { normalizeLookupKey } from '../core/textNormalize';
 
 export type WordStatusType = 'new' | 'learning' | 'known' | 'ignored';
 
@@ -232,6 +233,12 @@ export interface ImportRecord {
   version?: string;
   description?: string;
   hasNonEnglishGlosses?: boolean;
+  sourceTag?: 'hosted' | 'manual' | 'bundled';
+  hostedFileId?: string;
+  manifestVersion?: string;
+  sha256?: string;
+  variant?: string;
+  fileUrl?: string;
 }
 
 export interface JmdictEntryItem {
@@ -328,6 +335,17 @@ export interface CustomPackAssetItem {
   createdAt: number;
 }
 
+export interface FrequencyEntryItem {
+  id: string; // `${languageCode}:${normalizedWord}`
+  languageCode: string;
+  word: string; // exact NFC spelling
+  normalizedWord: string; // normalizeLookupKey(word, languageCode)
+  rank: number; // lowest (most frequent) rank across imports
+  importIds: string[];
+  ranksByImport?: Record<string, number>;
+  updatedAt: number;
+}
+
 export class LinguaForgeDatabase extends Dexie {
   documents!: Table<DocumentItem, number>;
   wordStatuses!: Table<WordStatusItem, number>;
@@ -348,6 +366,7 @@ export class LinguaForgeDatabase extends Dexie {
   installedPacks!: Table<InstalledLanguagePackRecord, string>;
   packForms!: Table<PackFormItem, [string, string]>;
   customPackAssets!: Table<CustomPackAssetItem, string>;
+  frequencyEntries!: Table<FrequencyEntryItem, string>;
 
   constructor() {
     super('LinguaForgeDB');
@@ -601,15 +620,60 @@ export class LinguaForgeDatabase extends Dexie {
     this.version(15).stores({
       customPackAssets: 'id, languageId, category, createdAt',
     });
+
+    this.version(16).stores({
+      frequencyEntries: 'id, [languageCode+normalizedWord], languageCode, normalizedWord, rank, *importIds',
+    });
   }
 }
 
 export const db = new LinguaForgeDatabase();
 
+/**
+ * Looks up the best (lowest) standalone frequency rank for any of the candidate terms
+ * in the given language using canonical normalized keys.
+ */
+export async function lookupFrequencyRank(
+  languageCode: string,
+  terms: string[]
+): Promise<FrequencyEntryItem | null> {
+  const normKeys = Array.from(
+    new Set(
+      terms
+        .map((t) => normalizeLookupKey(t || '', languageCode))
+        .filter(Boolean)
+    )
+  );
+  if (normKeys.length === 0) return null;
+
+  try {
+    const ids = normKeys.map((k) => `${languageCode}:${k}`);
+    const rows = await db.frequencyEntries.bulkGet(ids);
+    let best: FrequencyEntryItem | null = null;
+    for (const row of rows) {
+      if (!row || typeof row.rank !== 'number' || row.rank <= 0) continue;
+      if (!best || row.rank < best.rank) {
+        best = row;
+      }
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
+
+export async function getFrequencyCount(languageCode: string): Promise<number> {
+  try {
+    return await db.frequencyEntries.where('languageCode').equals(languageCode).count();
+  } catch {
+    return 0;
+  }
+}
+
 export async function hasImportedDictionary(languageCode = 'ja'): Promise<boolean> {
   try {
-    const importCount = await db.imports.where('languageCode').equals(languageCode).count();
-    if (importCount > 0) return true;
+    const imports = await db.imports.where('languageCode').equals(languageCode).toArray();
+    if (imports.some((imp) => imp.kind === 'dictionary' || imp.entryCount > 0)) return true;
     const entryCount = await db.jmdictEntries.where('languageCode').equals(languageCode).count();
     return entryCount > 0;
   } catch {
@@ -771,6 +835,60 @@ export async function deleteImportInBatches(
     return;
   }
 
+  // If this is a frequency import, clean standalone frequencyEntries first
+  if (imp.kind === 'frequency') {
+    const freqWithImport = await db.frequencyEntries
+      .where('importIds')
+      .equals(importId)
+      .toArray();
+
+    const freqTotal = freqWithImport.length;
+    const FREQ_BATCH_SIZE = 1500;
+    let freqProcessed = 0;
+
+    for (let i = 0; i < freqTotal; i += FREQ_BATCH_SIZE) {
+      const chunk = freqWithImport.slice(i, i + FREQ_BATCH_SIZE);
+      const toDelete: string[] = [];
+      const toUpdate: FrequencyEntryItem[] = [];
+
+      for (const f of chunk) {
+        const remainingIds = (f.importIds || []).filter((id) => id !== importId);
+        const nextRanksByImport = { ...(f.ranksByImport || {}) };
+        delete nextRanksByImport[importId];
+
+        if (remainingIds.length === 0) {
+          toDelete.push(f.id);
+        } else {
+          const remainingRanks = Object.values(nextRanksByImport).filter(
+            (r): r is number => typeof r === 'number' && r > 0
+          );
+          f.importIds = remainingIds;
+          f.ranksByImport = nextRanksByImport;
+          if (remainingRanks.length > 0) {
+            f.rank = Math.min(...remainingRanks);
+          }
+          f.updatedAt = Date.now();
+          toUpdate.push(f);
+        }
+      }
+
+      if (toDelete.length > 0) {
+        await db.frequencyEntries.bulkDelete(toDelete);
+      }
+      if (toUpdate.length > 0) {
+        await db.frequencyEntries.bulkPut(toUpdate);
+      }
+
+      freqProcessed += chunk.length;
+      onProgress?.(
+        freqTotal > 0 ? Math.round((freqProcessed / freqTotal) * 100) : 100,
+        freqProcessed,
+        freqTotal
+      );
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+
   // Find all entries in jmdictEntries that reference this importId
   const entriesWithImport = await db.jmdictEntries
     .where('importIds')
@@ -867,6 +985,7 @@ export async function deleteJmdictInBatches(
     await db.jmdictEntries.bulkDelete(remainingKeys);
   }
   await db.packForms.where('languageCode').equals(packId).delete();
+  await db.frequencyEntries.where('languageCode').equals(packId).delete();
 
   await db.dictionaryMeta.delete(packId);
   onProgress?.(100, remainingKeys.length, remainingKeys.length);
@@ -930,7 +1049,7 @@ export async function reindexEnglishGlosses(
 export async function clearAllLanguageData(): Promise<void> {
   await db.transaction(
     'rw',
-    [db.jmdictEntries, db.dictionaryMeta, db.importedData, db.imports, db.downloadedAssets, db.installedPacks, db.packForms, db.kanjiEntries, db.settings],
+    [db.jmdictEntries, db.dictionaryMeta, db.importedData, db.imports, db.downloadedAssets, db.installedPacks, db.packForms, db.kanjiEntries, db.frequencyEntries, db.settings],
     async () => {
       await db.jmdictEntries.clear();
       await db.dictionaryMeta.clear();
@@ -940,7 +1059,9 @@ export async function clearAllLanguageData(): Promise<void> {
       await db.installedPacks.clear();
       await db.packForms.clear();
       await db.kanjiEntries.clear();
+      await db.frequencyEntries.clear();
       await db.settings.delete('installedBundledPacksMap');
+      await db.settings.delete('hostedCreditsCache');
     }
   );
 

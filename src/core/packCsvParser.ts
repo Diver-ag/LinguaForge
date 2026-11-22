@@ -262,7 +262,8 @@ export function parseRfcDelimitedText(
       continue;
     }
 
-    if (ch === '"' && field.length === 0 && !startedQuoted) {
+    if (ch === '"' && field.trim().length === 0 && !startedQuoted) {
+      field = '';
       inQuotes = true;
       startedQuoted = true;
       continue;
@@ -359,6 +360,7 @@ const ALL_KNOWN_PACK_HEADERS = new Set([
   'rank',
   'frequency',
   'freq',
+  'count',
   'frequencyrank',
   'frequency_rank',
   'index',
@@ -639,7 +641,7 @@ export function detectCategoryColumnMapping(
 
   const rankIdx = findHeaderIndex(
     normHeaders,
-    ['rank', 'frequency', 'freq', 'index', 'frequencyrank', 'frequency_rank', 'f'],
+    ['rank', 'frequency', 'freq', 'count', 'index', 'frequencyrank', 'frequency_rank', 'f'],
     used
   );
   if (rankIdx !== -1) used.add(rankIdx);
