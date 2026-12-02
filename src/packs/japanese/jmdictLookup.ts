@@ -95,6 +95,7 @@ function mapJmdictItemToEntry(
     isSampleFallback: false,
     sourceKind: kind,
     importIds: item.importIds,
+    ...(item.examples && item.examples.length > 0 ? { examples: item.examples } : {}),
     conjugatedForm: isConjugated ? requestedSurface : undefined,
     inflectedSurface: isConjugated ? requestedSurface : undefined,
     grammarSuffix: explained?.grammarSuffix,
@@ -235,9 +236,67 @@ export function lookupSampleDictionary(
   return null;
 }
 
+function isSentenceEntry(item: JmdictEntryItem): boolean {
+  return Boolean(item.kinds?.includes('sentences')) || determineEntryKind(item) === 'sentences';
+}
+
+function jmdictItemToExampleSentence(item: JmdictEntryItem): {
+  original: string;
+  translation: string;
+  reading?: string;
+} | null {
+  const original = item.primaryWord?.trim();
+  if (!original) return null;
+  const translation = item.senses?.[0]?.glosses?.[0]?.trim() || '';
+  const reading = item.primaryReading?.trim() || undefined;
+  return { original, translation, ...(reading ? { reading } : {}) };
+}
+
+async function fetchSentenceExamplesByTerms(
+  terms: string[],
+  languageCode: string
+): Promise<Array<{ original: string; translation: string; reading?: string }>> {
+  const queryForms = collectNormalizedForms(terms.filter(Boolean), languageCode);
+  if (queryForms.length === 0) return [];
+  try {
+    const rows = await db.jmdictEntries.where('forms').anyOf(queryForms).toArray();
+    const out: Array<{ original: string; translation: string; reading?: string }> = [];
+    const seen = new Set<string>();
+    for (const r of rows) {
+      if (r.languageCode && r.languageCode !== languageCode) continue;
+      if (!isSentenceEntry(r)) continue;
+      const ex = jmdictItemToExampleSentence(r);
+      if (ex && !seen.has(ex.original)) {
+        seen.add(ex.original);
+        out.push(ex);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function mergeExamplesUnique(
+  ...lists: Array<Array<{ original: string; translation: string; reading?: string }> | undefined>
+): Array<{ original: string; translation: string; reading?: string }> {
+  const out: Array<{ original: string; translation: string; reading?: string }> = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const ex of list) {
+      if (!ex.original || seen.has(ex.original)) continue;
+      seen.add(ex.original);
+      out.push(ex);
+    }
+  }
+  return out;
+}
+
 /**
  * Searches across all installed imports of the active language.
- * Groups results by source: Words, Names, Kanji, Examples, with no duplicate entries.
+ * Imports of kind 'sentences' are NEVER returned as dictionary entries or titles —
+ * they only populate `examples` for matching headwords/lemmas.
  */
 export async function lookupJmdict(
   surface: string,
@@ -265,6 +324,13 @@ export async function lookupJmdict(
   if (protectedInfo && (!cleanLemma || cleanLemma === cleanSurface)) {
     const sampleHit = JAPANESE_DICTIONARY_SAMPLE.find((e) => e.word === cleanSurface);
     const primary = buildProtectedGrammarEntry(protectedInfo, sampleHit);
+    const sentenceExamples = await fetchSentenceExamplesByTerms(
+      [cleanSurface, ...(cleanLemma ? [cleanLemma] : [])],
+      languageCode
+    );
+    if (sentenceExamples.length > 0) {
+      primary.examples = mergeExamplesUnique(primary.examples, sentenceExamples);
+    }
     return {
       primaryEntry: primary,
       allEntries: [primary],
@@ -278,7 +344,7 @@ export async function lookupJmdict(
     };
   }
 
-  // Check if imported dictionary/data exists for this language
+  // Check if a real dictionary/names/kanji import exists for this language (excludes 'sentences')
   const hasImported = await hasImportedDictionary(languageCode);
 
   if (!hasImported) {
@@ -300,18 +366,74 @@ export async function lookupJmdict(
       });
     }
 
-    const words = sampleEntry ? [sampleEntry] : [];
-    await attachStandaloneFrequencyToJa(
-      languageCode,
-      [cleanSurface, ...(cleanLemma ? [cleanLemma] : [])],
-      sampleEntry,
-      words
-    );
+    const exampleTerms = [
+      cleanSurface,
+      ...(cleanLemma ? [cleanLemma] : []),
+      ...(sampleEntry ? [sampleEntry.word, ...(sampleEntry.readings || [])] : []),
+    ];
+    const sentenceExamples = await fetchSentenceExamplesByTerms(exampleTerms, languageCode);
+
+    if (sampleEntry) {
+      if (sentenceExamples.length > 0) {
+        sampleEntry.examples = mergeExamplesUnique(sampleEntry.examples, sentenceExamples);
+      }
+      const words = [sampleEntry];
+      await attachStandaloneFrequencyToJa(
+        languageCode,
+        [cleanSurface, ...(cleanLemma ? [cleanLemma] : [])],
+        sampleEntry,
+        words
+      );
+      return {
+        primaryEntry: sampleEntry,
+        allEntries: words,
+        groupedResults: {
+          words,
+          names: [],
+          kanji: kanjiMatches,
+          examples: [],
+        },
+        isSampleFallback: true,
+      };
+    }
+
+    if (sentenceExamples.length > 0) {
+      const headword = cleanLemma || cleanSurface;
+      const carrier: DictionaryEntry = {
+        id: `no-def-${headword}`,
+        word: headword,
+        readings: cleanReading ? [cleanReading] : [],
+        meanings: [],
+        partsOfSpeech: [],
+        examples: sentenceExamples,
+        allEntries: [],
+        groupedResults: {
+          words: [],
+          names: [],
+          kanji: kanjiMatches,
+          examples: [],
+        },
+        sourceKind: 'dictionary',
+        isSampleFallback: true,
+      };
+      return {
+        primaryEntry: carrier,
+        allEntries: [],
+        groupedResults: {
+          words: [],
+          names: [],
+          kanji: kanjiMatches,
+          examples: [],
+        },
+        isSampleFallback: true,
+      };
+    }
+
     return {
-      primaryEntry: sampleEntry,
-      allEntries: words,
+      primaryEntry: null,
+      allEntries: [],
       groupedResults: {
-        words,
+        words: [],
         names: [],
         kanji: kanjiMatches,
         examples: [],
@@ -320,28 +442,38 @@ export async function lookupJmdict(
     };
   }
 
-  // Map to store matched entries keyed by entry id
+  // Real dictionary entries only (dictionary, names, kanji) vs isolated sentence examples
   const matchesMap = new Map<string, { item: JmdictEntryItem; matchTier: number }>();
+  const sentenceMap = new Map<string, { original: string; translation: string; reading?: string }>();
+
+  const collectDbRows = (rows: JmdictEntryItem[], matchTier: number) => {
+    for (const item of rows) {
+      if (item.languageCode && item.languageCode !== languageCode) continue;
+      if (isSentenceEntry(item)) {
+        const ex = jmdictItemToExampleSentence(item);
+        if (ex && !sentenceMap.has(ex.original)) {
+          sentenceMap.set(ex.original, ex);
+        }
+        continue;
+      }
+      if (!matchesMap.has(item.id)) {
+        matchesMap.set(item.id, { item, matchTier });
+      }
+    }
+  };
 
   // 1. Exact & normalized surface search
   if (cleanSurface) {
     const surfaceForms = collectNormalizedForms([cleanSurface], languageCode);
     const surfaceMatches = await db.jmdictEntries.where('forms').anyOf(surfaceForms).toArray();
-    for (const item of surfaceMatches) {
-      if (!item.languageCode || item.languageCode === languageCode) {
-        matchesMap.set(item.id, { item, matchTier: 1 });
-      }
-    }
+    collectDbRows(surfaceMatches, 1);
   }
 
   // 2. Lemma search
   if (cleanLemma && cleanLemma !== cleanSurface) {
-    const lemmaMatches = await db.jmdictEntries.where('forms').equals(cleanLemma).toArray();
-    for (const item of lemmaMatches) {
-      if ((!item.languageCode || item.languageCode === languageCode) && !matchesMap.has(item.id)) {
-        matchesMap.set(item.id, { item, matchTier: 2 });
-      }
-    }
+    const lemmaForms = collectNormalizedForms([cleanLemma], languageCode);
+    const lemmaMatches = await db.jmdictEntries.where('forms').anyOf(lemmaForms).toArray();
+    collectDbRows(lemmaMatches, 2);
   }
 
   // 2b. Indexed packForms inflection-to-lemma search (O(1))
@@ -353,11 +485,7 @@ export async function lookupJmdict(
           .where('forms')
           .anyOf(formRow.lemmas)
           .toArray();
-        for (const item of formLemmaMatches) {
-          if ((!item.languageCode || item.languageCode === languageCode) && !matchesMap.has(item.id)) {
-            matchesMap.set(item.id, { item, matchTier: 2 });
-          }
-        }
+        collectDbRows(formLemmaMatches, 2);
       }
     } catch {
       // Ignore if packForms not yet populated
@@ -374,49 +502,88 @@ export async function lookupJmdict(
         .where('forms')
         .anyOf(Array.from(new Set(deinfCandidates)))
         .toArray();
-      for (const item of deinfMatches) {
-        if ((!item.languageCode || item.languageCode === languageCode) && !matchesMap.has(item.id)) {
-          matchesMap.set(item.id, { item, matchTier: 2 });
-        }
-      }
+      collectDbRows(deinfMatches, 2);
     }
   }
 
   // 3. Reading search
   if (cleanReading && cleanReading !== cleanSurface && cleanReading !== cleanLemma) {
     const readingMatches = await db.jmdictEntries.where('forms').equals(cleanReading).toArray();
-    for (const item of readingMatches) {
-      if ((!item.languageCode || item.languageCode === languageCode) && !matchesMap.has(item.id)) {
-        matchesMap.set(item.id, { item, matchTier: 3 });
-      }
-    }
+    collectDbRows(readingMatches, 3);
   }
 
-  // Fallback to sample dictionary if no matches in IndexedDB
+  // Fallback to sample dictionary ONLY if no real dictionary/names/kanji entries matched
   if (matchesMap.size === 0) {
     const sampleEntry = lookupSampleDictionary(cleanSurface, cleanLemma);
-    const words = sampleEntry ? [sampleEntry] : [];
-    await attachStandaloneFrequencyToJa(
-      languageCode,
-      [cleanSurface, ...(cleanLemma ? [cleanLemma] : [])],
-      sampleEntry,
-      words
+    const extraSentences = await fetchSentenceExamplesByTerms(
+      [
+        cleanSurface,
+        ...(cleanLemma ? [cleanLemma] : []),
+        ...(sampleEntry ? [sampleEntry.word, ...(sampleEntry.readings || [])] : []),
+      ],
+      languageCode
     );
+    const mergedExamples = mergeExamplesUnique(
+      sampleEntry?.examples,
+      Array.from(sentenceMap.values()),
+      extraSentences
+    );
+
+    if (sampleEntry) {
+      if (mergedExamples.length > 0) {
+        sampleEntry.examples = mergedExamples;
+      }
+      const words = [sampleEntry];
+      await attachStandaloneFrequencyToJa(
+        languageCode,
+        [cleanSurface, ...(cleanLemma ? [cleanLemma] : [])],
+        sampleEntry,
+        words
+      );
+      return {
+        primaryEntry: sampleEntry,
+        allEntries: words,
+        groupedResults: {
+          words,
+          names: [],
+          kanji: [],
+          examples: [],
+        },
+        isSampleFallback: true,
+      };
+    }
+
+    if (mergedExamples.length > 0) {
+      const headword = cleanLemma || cleanSurface;
+      const carrier: DictionaryEntry = {
+        id: `no-def-${headword}`,
+        word: headword,
+        readings: cleanReading ? [cleanReading] : [],
+        meanings: [],
+        partsOfSpeech: [],
+        examples: mergedExamples,
+        allEntries: [],
+        groupedResults: { words: [], names: [], kanji: [], examples: [] },
+        sourceKind: 'dictionary',
+        isSampleFallback: true,
+      };
+      return {
+        primaryEntry: carrier,
+        allEntries: [],
+        groupedResults: { words: [], names: [], kanji: [], examples: [] },
+        isSampleFallback: true,
+      };
+    }
+
     return {
-      primaryEntry: sampleEntry,
-      allEntries: words,
-      groupedResults: {
-        words,
-        names: [],
-        kanji: [],
-        examples: [],
-      },
+      primaryEntry: null,
+      allEntries: [],
+      groupedResults: { words: [], names: [], kanji: [], examples: [] },
       isSampleFallback: true,
     };
   }
 
-  // Rank entries:
-  // Sort by priorityScore descending
+  // Rank real entries by priorityScore & matchTier
   const ranked = Array.from(matchesMap.values()).sort((a, b) => {
     const scoreDiff = b.item.priorityScore - a.item.priorityScore;
     if (a.matchTier === b.matchTier) {
@@ -428,7 +595,6 @@ export async function lookupJmdict(
     return a.matchTier - b.matchTier;
   });
 
-  const allEntries: DictionaryEntry[] = [];
   const groupedResults = {
     words: [] as DictionaryEntry[],
     names: [] as DictionaryEntry[],
@@ -443,14 +609,10 @@ export async function lookupJmdict(
     seenIds.add(item.id);
 
     const entry = mapJmdictItemToEntry(item, cleanSurface, cleanLemma);
-    allEntries.push(entry);
-
     if (entry.sourceKind === 'names') {
       groupedResults.names.push(entry);
     } else if (entry.sourceKind === 'kanji') {
       groupedResults.kanji.push(entry);
-    } else if (entry.sourceKind === 'sentences') {
-      groupedResults.examples.push(entry);
     } else {
       groupedResults.words.push(entry);
     }
@@ -473,22 +635,30 @@ export async function lookupJmdict(
     });
   }
 
-  // Primary entry: prefer highest-ranked word, fallback to highest-ranked name or other
-  const primary = groupedResults.words[0] || groupedResults.names[0] || allEntries[0] || null;
+  // Real lookup order: dictionary words -> names -> kanji (never sentences)
+  const allEntries: DictionaryEntry[] = [
+    ...groupedResults.words,
+    ...groupedResults.names,
+    ...groupedResults.kanji,
+  ];
+  const primary = groupedResults.words[0] || groupedResults.names[0] || groupedResults.kanji[0] || null;
 
   if (primary) {
-    if (groupedResults.examples.length > 0) {
-      const mergedExamples = [...(primary.examples || [])];
-      const seenSentences = new Set(mergedExamples.map((e) => e.original));
-      for (const exEntry of groupedResults.examples) {
-        if (!exEntry.word || seenSentences.has(exEntry.word)) continue;
-        seenSentences.add(exEntry.word);
-        mergedExamples.push({
-          original: exEntry.word,
-          translation: exEntry.meanings?.[0] || '',
-          reading: exEntry.readings?.[0] || undefined,
-        });
-      }
+    const extraTermSentences = await fetchSentenceExamplesByTerms(
+      [
+        cleanSurface,
+        ...(cleanLemma ? [cleanLemma] : []),
+        primary.word,
+        ...(primary.readings || []),
+      ],
+      languageCode
+    );
+    const mergedExamples = mergeExamplesUnique(
+      primary.examples,
+      Array.from(sentenceMap.values()),
+      extraTermSentences
+    );
+    if (mergedExamples.length > 0) {
       primary.examples = mergedExamples;
     }
     primary.allEntries = allEntries;

@@ -4,7 +4,7 @@ import { packSupportsRuby, type DictionaryEntry, type Token } from '../../core/l
 import { db, type WordStatusType } from '../../db/db';
 import { addCardsForWord } from '../../db/cards';
 import { getLanguagePack } from '../../packs/registry';
-import { useAppStore, type FuriganaMode, type FontSize } from '../../store/useAppStore';
+import { useAppStore, type FuriganaMode, type FontSize, type ZhPinyinMode } from '../../store/useAppStore';
 import { getTokenizerWarning } from '../../packs/japanese/tokenizer';
 import { extractSentenceWithOffsets } from '../../core/cloze';
 import { WordPopup } from './WordPopup';
@@ -12,6 +12,8 @@ import { TextStatsModal } from './TextStatsModal';
 import { FuriganaText } from '../../ui/FuriganaText';
 import { JAPANESE_DICTIONARY_SAMPLE } from '../../packs/japanese/dictionaryData';
 import { PROTECTED_JA_GRAMMAR_TOKENS } from '../../packs/japanese/deinflector';
+import { buildKoreanRomanizationSegments } from '../../packs/multilingualPack';
+import { formatPinyinReading } from '../../core/pinyinUtils';
 import {
   BookOpen,
   ArrowLeft,
@@ -36,10 +38,15 @@ export const ReaderView: React.FC = () => {
     activeDocument,
     wordStatuses,
     furiganaMode,
+    zhPinyinMode,
+    zhToneColors,
+    koRomanizationMode,
     colorCodingEnabled,
     jlptUnderlineEnabled,
     fontSize,
     setFuriganaMode,
+    setZhPinyinMode,
+    setKoRomanizationMode,
     setFontSize,
     recordLookup,
     setActiveDocument,
@@ -245,7 +252,11 @@ export const ReaderView: React.FC = () => {
     }
 
     hoverTimerRef.current = window.setTimeout(async () => {
-      const entry = await pack.lookup(token.surface, token.baseForm);
+      const entry = await pack.lookup(
+        token.surface,
+        token.baseForm,
+        token.isProperNoun ? { properNoun: true } : undefined
+      );
       const fullText = activeDocument?.content || '';
       const withOffsets = extractSentenceWithOffsets(fullText, token.startIndex, token.endIndex);
       const sentence =
@@ -293,7 +304,11 @@ export const ReaderView: React.FC = () => {
     if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
 
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    const entry = await pack.lookup(token.surface, token.baseForm);
+    const entry = await pack.lookup(
+      token.surface,
+      token.baseForm,
+      token.isProperNoun ? { properNoun: true } : undefined
+    );
     const fullText = activeDocument?.content || '';
     const withOffsets = extractSentenceWithOffsets(fullText, token.startIndex, token.endIndex);
     const sentence =
@@ -402,14 +417,25 @@ export const ReaderView: React.FC = () => {
     }
   };
 
-  // Font sizing classes with line-height about 2.2 for furigana headroom without extra gaps
+  // Font sizing classes with generous line-height so readings above words never overlap the line above
+  const hasVisibleReadingAbove =
+    (activeLanguageId === 'ko' && koRomanizationMode === 'rr') ||
+    (activeLanguageId === 'zh' && zhPinyinMode !== 'off');
   const fontClass =
     fontSize === 'sm'
-      ? 'text-base leading-[2.2]'
+      ? hasVisibleReadingAbove
+        ? 'text-base leading-[2.4]'
+        : 'text-base leading-[2.2]'
       : fontSize === 'lg'
-      ? 'text-2xl leading-[2.2]'
+      ? hasVisibleReadingAbove
+        ? 'text-2xl leading-[2.35]'
+        : 'text-2xl leading-[2.2]'
       : fontSize === 'xl'
-      ? 'text-3xl leading-[2.3]'
+      ? hasVisibleReadingAbove
+        ? 'text-3xl leading-[2.4]'
+        : 'text-3xl leading-[2.3]'
+      : hasVisibleReadingAbove
+      ? 'text-xl leading-[2.35]'
       : 'text-xl leading-[2.2]';
 
   return (
@@ -438,8 +464,8 @@ export const ReaderView: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2">
-            {/* Furigana / Pinyin ruby toggle (shown only for languages supporting ruby annotations) */}
-            {supportsRuby && (
+            {/* Reading system toggle: Japanese Furigana / Mandarin Pinyin / Korean Romanization */}
+            {pack.id === 'ja' && supportsRuby && (
               <button
                 onClick={() => {
                   const next: FuriganaMode =
@@ -453,11 +479,55 @@ export const ReaderView: React.FC = () => {
                     ? 'bg-amber-50 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800'
                     : 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-transparent'
                 }`}
-                title={pack.id === 'zh' ? 'Pinyin Display Mode' : 'Furigana Display Mode'}
+                title="Furigana Display Mode"
               >
                 <Eye className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{pack.id === 'zh' ? 'Pinyin:' : 'Furigana:'}</span>
+                <span className="hidden sm:inline">Furigana:</span>
                 <span className="capitalize">{furiganaMode}</span>
+              </button>
+            )}
+
+            {pack.id === 'zh' && (
+              <button
+                onClick={() => {
+                  const next: ZhPinyinMode =
+                    zhPinyinMode === 'marks' ? 'numbers' : zhPinyinMode === 'numbers' ? 'off' : 'marks';
+                  setZhPinyinMode(next);
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                  zhPinyinMode !== 'off'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 border-indigo-200 dark:border-indigo-800'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-transparent'
+                }`}
+                title="Pinyin Display Mode"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Pinyin:</span>
+                <span>
+                  {zhPinyinMode === 'marks'
+                    ? 'Tone marks'
+                    : zhPinyinMode === 'numbers'
+                    ? 'Tone numbers'
+                    : 'Off'}
+                </span>
+              </button>
+            )}
+
+            {pack.id === 'ko' && (
+              <button
+                onClick={() => {
+                  setKoRomanizationMode(koRomanizationMode === 'rr' ? 'off' : 'rr');
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                  koRomanizationMode === 'rr'
+                    ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 border-indigo-200 dark:border-indigo-800'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-transparent'
+                }`}
+                title="Korean Romanization Mode"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Romanization:</span>
+                <span>{koRomanizationMode === 'rr' ? 'Revised' : 'Off'}</span>
               </button>
             )}
 
@@ -572,7 +642,7 @@ export const ReaderView: React.FC = () => {
             )}
 
             {/* Tokenized Text rendering: if tokens not yet available, show plain text */}
-            <div className={`font-sans select-text ${fontClass}`}>
+            <div className={`font-sans select-text ${fontClass} ${pack.id === 'ko' ? 'break-keep' : ''}`}>
               {tokens.length === 0 ? (
                 <div className="whitespace-pre-wrap leading-relaxed text-[var(--text)]">
                   {activeDocument.content}
@@ -643,6 +713,41 @@ export const ReaderView: React.FC = () => {
                   : 'hover:bg-[var(--reader-hover)]';
 
                 const hasFurigana = token.furiganaSegments && token.furiganaSegments.length > 0;
+                const zhSegments =
+                  pack.id === 'zh' && hasFurigana
+                    ? token.furiganaSegments!.map((seg) =>
+                        seg.ruby
+                          ? {
+                              ...seg,
+                              ruby: formatPinyinReading(
+                                seg.ruby,
+                                zhPinyinMode === 'off' ? 'marks' : zhPinyinMode
+                              ),
+                            }
+                          : seg
+                      )
+                    : undefined;
+                const koSegments =
+                  pack.id === 'ko' && koRomanizationMode === 'rr'
+                    ? buildKoreanRomanizationSegments(token.surface)
+                    : undefined;
+
+                const hasReadingAbove =
+                  pack.id === 'zh'
+                    ? zhPinyinMode !== 'off' && Boolean(zhSegments?.some((s) => Boolean(s.ruby)))
+                    : pack.id === 'ko'
+                    ? koRomanizationMode === 'rr' && Boolean(koSegments?.some((s) => Boolean(s.ruby)))
+                    : furiganaMode !== 'never' &&
+                      Boolean(hasFurigana && token.furiganaSegments!.some((s) => Boolean(s.ruby)));
+
+                const isLongSafetyToken = token.surface.length > 20;
+                const tokenWrapClass = isLongSafetyToken
+                  ? 'wrap-anywhere'
+                  : hasReadingAbove
+                  ? 'inline-block whitespace-nowrap'
+                  : pack.id === 'ko'
+                  ? 'break-keep'
+                  : '';
 
                 return (
                   <span
@@ -651,9 +756,22 @@ export const ReaderView: React.FC = () => {
                     onMouseEnter={(e) => handleTokenMouseEnter(token, e)}
                     onMouseLeave={handleTokenMouseLeave}
                     onClick={(e) => handleTokenClick(token, e)}
-                    className={`group/token cursor-pointer transition-colors duration-100 px-0.5 rounded ${statusStyle} ${highlightClass}`}
+                    className={`group/token cursor-pointer transition-colors duration-100 px-0.5 rounded ${tokenWrapClass} ${statusStyle} ${highlightClass}`}
                   >
-                    {hasFurigana ? (
+                    {pack.id === 'zh' && zhSegments ? (
+                      <FuriganaText
+                        segments={zhSegments}
+                        furiganaMode={zhPinyinMode === 'off' ? 'never' : 'always'}
+                        zhToneColors={zhToneColors}
+                        rtClassName="text-[var(--reader-ruby)] font-medium"
+                      />
+                    ) : pack.id === 'ko' && koSegments && koSegments.some((s) => Boolean(s.ruby)) ? (
+                      <FuriganaText
+                        segments={koSegments}
+                        furiganaMode="always"
+                        rtClassName="text-[var(--reader-ruby)] font-medium"
+                      />
+                    ) : hasFurigana ? (
                       <FuriganaText
                         segments={token.furiganaSegments}
                         furiganaMode={furiganaMode}
@@ -746,7 +864,13 @@ export const ReaderView: React.FC = () => {
                 : null
             );
             setIsPinned(true);
-            pack.lookup(token.surface, token.baseForm).then(setActiveEntry);
+            pack
+              .lookup(
+                token.surface,
+                token.baseForm,
+                token.isProperNoun ? { properNoun: true } : undefined
+              )
+              .then(setActiveEntry);
           }}
         />
       )}

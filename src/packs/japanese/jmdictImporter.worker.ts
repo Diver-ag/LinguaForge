@@ -26,6 +26,10 @@ import {
   normalizeLookupKey,
 } from '../../core/textNormalize';
 import { mapFrequencyRankToLevel } from '../../core/languagePack';
+import {
+  extractJmdictExamplesFromSenses,
+  isJmdictSimplifiedPayload,
+} from '../../core/packImportEngine';
 import type {
   JmdictEntryItem,
   DictionaryMetaItem,
@@ -259,6 +263,8 @@ function transformWord(
   const primaryWord = kanjiList[0]?.text || kanaList[0]?.text || `word-${index}`;
   const primaryReading = kanaList[0]?.text || '';
 
+  const examples = extractJmdictExamplesFromSenses(w.sense || []);
+
   // Keep Japanese JMdict IDs intact for backward compat; namespace non-Japanese IDs by language
   const entryId =
     languageCode === 'ja'
@@ -282,6 +288,7 @@ function transformWord(
     frequencyRank: freq.frequencyRank,
     importIds: [],
     kinds: [kind],
+    ...(examples.length > 0 ? { examples } : {}),
   };
 }
 
@@ -487,9 +494,15 @@ self.addEventListener('message', async (e: MessageEvent) => {
         }
       }
 
+      // Classify jmdict-simplified by content first, regardless of filename ("examples" etc.)
+      const hasJmdictContent = !isCsv && isJmdictSimplifiedPayload(parsed);
+
       // Determine kind
       let kind: ImportKind = explicitKind || (parsed && !Array.isArray(parsed) ? parsed.kind : undefined);
-      if (!kind) {
+      if (hasJmdictContent) {
+        // jmdict-simplified payloads are ALWAYS dictionary (unless names/kanji) even if mislabeled as sentences or named *examples*
+        kind = kind === 'names' || kind === 'kanji' ? kind : 'dictionary';
+      } else if (!kind) {
         const lowerName = effectiveFileName.toLowerCase();
         if (lowerName.includes('name') || lowerName.includes('jmnedict')) {
           kind = 'names';
@@ -503,7 +516,11 @@ self.addEventListener('message', async (e: MessageEvent) => {
           kind = 'kanji-levels';
         } else if (lowerName.includes('kanji') || lowerName.includes('kanjidic')) {
           kind = 'kanji';
-        } else if (lowerName.includes('sentence') || lowerName.includes('tatoeba')) {
+        } else if (
+          lowerName.includes('sentence') ||
+          lowerName.includes('tatoeba') ||
+          lowerName.includes('example')
+        ) {
           kind = 'sentences';
         } else if (lowerName.includes('jlpt')) {
           kind = 'jlpt';
@@ -1142,7 +1159,9 @@ self.addEventListener('message', async (e: MessageEvent) => {
 
             // Match by kanji form
             const surfaceMatches = await workerDb.jmdictEntries.where('forms').equals(expr).toArray();
-            const langMatches = surfaceMatches.filter((e) => !e.languageCode || e.languageCode === languageCode);
+            const langMatches = surfaceMatches.filter(
+              (e) => (!e.languageCode || e.languageCode === languageCode) && !e.kinds?.includes('sentences')
+            );
 
             let targetEntries: JmdictEntryItem[] = [];
 
@@ -1399,6 +1418,17 @@ self.addEventListener('message', async (e: MessageEvent) => {
 
             existing.senses = [...existing.senses, ...newEntry.senses];
             existing.priorityScore = Math.max(existing.priorityScore, newEntry.priorityScore);
+            if (newEntry.examples && newEntry.examples.length > 0) {
+              const mergedEx = [...(existing.examples || [])];
+              const seenEx = new Set(mergedEx.map((ex) => ex.original));
+              for (const ex of newEntry.examples) {
+                if (ex.original && !seenEx.has(ex.original)) {
+                  seenEx.add(ex.original);
+                  mergedEx.push(ex);
+                }
+              }
+              existing.examples = mergedEx;
+            }
             batch.push(existing);
           } else {
             newEntry.importIds = [importId];

@@ -4,8 +4,10 @@ import {
   clearLastDbError,
   db,
   getDatabaseStatus,
+  getImports,
   type DatabaseStatusReport,
   type DeckItem,
+  type ImportRecord,
 } from '../../db/db';
 import {
   getDbOptimizationProgress,
@@ -36,7 +38,14 @@ import {
   generateDemoHistory,
   getDemoDataStatus,
 } from '../../core/demoData';
-import { useAppStore, type AppTheme, type FuriganaMode, type FontSize } from '../../store/useAppStore';
+import {
+  useAppStore,
+  type AppTheme,
+  type FuriganaMode,
+  type FontSize,
+  type ZhPinyinMode,
+  type KoRomanizationMode,
+} from '../../store/useAppStore';
 import {
   getStoredApiKey,
   setStoredApiKey,
@@ -51,6 +60,11 @@ import { runTokenizerDiagnostics, type TokenizerDiagnosticsInfo } from '../../pa
 import { packSupportsRuby } from '../../core/languagePack';
 import { getAllLanguagePacks, getLanguagePack } from '../../packs/registry';
 import { LanguagePackManagerGrid } from '../packs/LanguagePackManagerGrid';
+import {
+  getImportWorkerStatus,
+  subscribeImportWorkerStatus,
+  type ImportWorkerStatus,
+} from '../../core/packManager';
 import {
   getBrowserOnlineStatus,
   getVoicesForLanguage,
@@ -103,6 +117,12 @@ export const SettingsView: React.FC = () => {
     setTheme,
     furiganaMode,
     setFuriganaMode,
+    zhPinyinMode,
+    setZhPinyinMode,
+    zhToneColors,
+    setZhToneColors,
+    koRomanizationMode,
+    setKoRomanizationMode,
     colorCodingEnabled,
     setColorCodingEnabled,
     jlptUnderlineEnabled,
@@ -141,6 +161,7 @@ export const SettingsView: React.FC = () => {
   const [manifestUrlInput, setManifestUrlInput] = useState<string>(DEFAULT_HOSTED_MANIFEST_URL);
   const [manifestSavedToast, setManifestSavedToast] = useState<string | null>(null);
   const [dbStatus, setDbStatus] = useState<DatabaseStatusReport | null>(null);
+  const [importTimings, setImportTimings] = useState<ImportRecord[]>([]);
   const [isLoadingDbStatus, setIsLoadingDbStatus] = useState(false);
   const [optProgress, setOptProgress] = useState<DbOptimizationProgress>(() =>
     getDbOptimizationProgress()
@@ -182,6 +203,9 @@ export const SettingsView: React.FC = () => {
   const [isOnline, setIsOnline] = useState<boolean>(getBrowserOnlineStatus());
   const [isTestingSpeech, setIsTestingSpeech] = useState(false);
   const [speechTestError, setSpeechTestError] = useState<string | null>(null);
+  const [importWorkerStatus, setImportWorkerStatus] = useState<ImportWorkerStatus>(() =>
+    getImportWorkerStatus()
+  );
 
   const loadDiagnostics = async () => {
     setIsRunningDiagnostics(true);
@@ -198,11 +222,17 @@ export const SettingsView: React.FC = () => {
   const refreshDatabaseStatus = async () => {
     setIsLoadingDbStatus(true);
     try {
-      const [status, savedCp] = await Promise.all([
+      const [status, savedCp, allImports] = await Promise.all([
         getDatabaseStatus(),
         loadSavedDbOptimizationCheckpoint(),
+        getImports(),
       ]);
       setDbStatus(status);
+      setImportTimings(
+        allImports
+          .slice()
+          .sort((a, b) => (b.date || 0) - (a.date || 0))
+      );
       if (savedCp && getDbOptimizationProgress().status === 'idle') {
         const pct =
           savedCp.status === 'completed'
@@ -229,6 +259,7 @@ export const SettingsView: React.FC = () => {
 
   useEffect(() => {
     const unsubOpt = subscribeDbOptimizationProgress(setOptProgress);
+    const unsubWorker = subscribeImportWorkerStatus(setImportWorkerStatus);
 
     async function loadData() {
       const key = await getStoredApiKey();
@@ -268,6 +299,7 @@ export const SettingsView: React.FC = () => {
 
     return () => {
       unsubOpt();
+      unsubWorker();
     };
   }, []);
 
@@ -892,11 +924,11 @@ export const SettingsView: React.FC = () => {
               </div>
             </div>
 
-            {/* Furigana / Pinyin Mode (only for ruby-supporting languages) */}
-            {supportsRuby && (
+            {/* Reading aids (per-language: Japanese Furigana, Mandarin Pinyin, Korean Romanization) */}
+            {activeLanguageId === 'ja' && supportsRuby && (
               <div className="space-y-2">
                 <label className="text-xs font-semibold text-[var(--text-secondary)] block">
-                  {activeLanguageId === 'zh' ? 'Default Pinyin Display' : 'Default Furigana Display'}
+                  Reading aids · Default Furigana Display
                 </label>
                 <div className="grid grid-cols-3 gap-2">
                   {(['always', 'hover', 'never'] as FuriganaMode[]).map((mode) => (
@@ -914,6 +946,111 @@ export const SettingsView: React.FC = () => {
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {activeLanguageId === 'zh' && (
+              <div className="space-y-3 sm:col-span-2 pt-2 border-t border-[var(--border)]">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-bold text-[var(--text)] block">
+                    Reading aids (Mandarin)
+                  </label>
+                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                    Level system: {activePack.levelSystem.name}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <span className="text-xs font-semibold text-[var(--text-secondary)] block">
+                      Pinyin Display
+                    </span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { id: 'off', label: 'Off' },
+                          { id: 'marks', label: 'Tone marks (nǐ hǎo)' },
+                          { id: 'numbers', label: 'Tone numbers (ni3 hao3)' },
+                        ] as { id: ZhPinyinMode; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setZhPinyinMode(opt.id)}
+                          className={`py-2 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center text-center transition ${
+                            zhPinyinMode === opt.id
+                              ? 'border-indigo-600 bg-[var(--accent-subtle)] text-[var(--accent-text)] dark:border-indigo-500 shadow-xs'
+                              : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--surface-muted)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <span className="text-xs font-semibold text-[var(--text-secondary)] block">
+                      Tone Colours
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setZhToneColors(!zhToneColors)}
+                      className={`w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-between transition ${
+                        zhToneColors
+                          ? 'border-indigo-600 bg-[var(--accent-subtle)] text-[var(--accent-text)] dark:border-indigo-500 shadow-xs'
+                          : 'border-[var(--border)] text-[var(--text-muted)] hover:bg-[var(--surface-muted)]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <span>Colour characters & pinyin by tone</span>
+                        <span className="font-bold tracking-wide">
+                          <span className="text-rose-600 dark:text-rose-400">mā</span>{' '}
+                          <span className="text-emerald-600 dark:text-emerald-400">má</span>{' '}
+                          <span className="text-blue-600 dark:text-blue-400">mǎ</span>{' '}
+                          <span className="text-purple-600 dark:text-purple-400">mà</span>
+                        </span>
+                      </span>
+                      <span className="font-bold">{zhToneColors ? 'ON' : 'OFF'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeLanguageId === 'ko' && (
+              <div className="space-y-2 sm:col-span-2 pt-2 border-t border-[var(--border)]">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-bold text-[var(--text)] block">
+                    Reading aids (Korean)
+                  </label>
+                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                    Level system: {activePack.levelSystem.name}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 max-w-md">
+                  {(
+                    [
+                      { id: 'off', label: 'Off' },
+                      { id: 'rr', label: 'Revised Romanization (hangugeo)' },
+                    ] as { id: KoRomanizationMode; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setKoRomanizationMode(opt.id)}
+                      className={`py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center text-center transition ${
+                        koRomanizationMode === opt.id
+                          ? 'border-indigo-600 bg-[var(--accent-subtle)] text-[var(--accent-text)] dark:border-indigo-500 shadow-xs'
+                          : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--surface-muted)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Romanization of sound changes is approximate.
+                </p>
               </div>
             )}
 
@@ -1947,6 +2084,16 @@ export const SettingsView: React.FC = () => {
                 </div>
               )}
 
+              {importWorkerStatus.unavailable && (
+                <div
+                  data-testid="settings-worker-unavailable-note"
+                  className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-300 flex items-center gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{importWorkerStatus.reason || 'Worker unavailable, using the main thread'}</span>
+                </div>
+              )}
+
               {/* Database Status Panel */}
               <div className="p-4 rounded-2xl bg-[var(--surface-muted)]/70 border border-[var(--border)] space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2061,6 +2208,48 @@ export const SettingsView: React.FC = () => {
                           </span>
                         </div>
                       ))}
+                    </div>
+                  </div>
+                )}
+
+                {importTimings.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                      Import timings ({importTimings.length} recorded imports)
+                    </div>
+                    <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                      {importTimings.map((imp) => {
+                        const durationText =
+                          typeof imp.durationMs === 'number'
+                            ? imp.durationMs < 1000
+                              ? `${imp.durationMs}ms`
+                              : `${(imp.durationMs / 1000).toFixed(2)}s`
+                            : '—';
+                        return (
+                          <div
+                            key={imp.importId}
+                            className="px-2.5 py-1.5 rounded-xl bg-[var(--surface)] border border-[var(--border)] flex items-center justify-between gap-2 text-[11px]"
+                          >
+                            <div className="min-w-0 flex items-center gap-2">
+                              <span className="font-mono font-bold uppercase text-indigo-600 dark:text-indigo-400 shrink-0">
+                                {imp.languageCode}
+                              </span>
+                              <span className="truncate font-medium text-[var(--text)]">
+                                {imp.fileName}
+                              </span>
+                              <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                                ({imp.kind})
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums">
+                              <span className="text-[10px] text-[var(--text-muted)]">
+                                {imp.entryCount.toLocaleString()} rows
+                              </span>
+                              <span className="font-bold text-[var(--text)]">{durationText}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}

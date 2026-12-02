@@ -203,6 +203,8 @@ export type ImportKind =
   | 'kanji'
   | 'sentences'
   | 'jlpt'
+  | 'level'
+  | 'forms'
   | 'frequency'
   | 'kanji-levels'
   | 'other';
@@ -230,6 +232,7 @@ export interface ImportRecord {
   fingerprint: string; // SHA-256 hash of first 1MB + last 1MB + size
   date: number; // timestamp
   entryCount: number;
+  durationMs?: number;
   version?: string;
   description?: string;
   hasNonEnglishGlosses?: boolean;
@@ -268,6 +271,7 @@ export interface JmdictEntryItem {
       tags?: string[];
     };
   };
+  examples?: { original: string; translation: string; reading?: string }[];
 }
 
 export interface DictionaryMetaItem {
@@ -320,6 +324,8 @@ export interface PackFormItem {
   languageCode: string;
   form: string;
   lemmas: string[];
+  importIds?: string[];
+  lemmasByImport?: Record<string, string[]>;
 }
 
 export interface CustomPackAssetItem {
@@ -825,15 +831,28 @@ export async function getFrequencyCount(languageCode: string): Promise<number> {
 export async function hasImportedDictionary(languageCode = 'ja'): Promise<boolean> {
   try {
     const imports = await db.imports.where('languageCode').equals(languageCode).toArray();
-    if (imports.some((imp) => imp.kind === 'dictionary' || imp.entryCount > 0)) return true;
-    const entryCount = await db.jmdictEntries.where('languageCode').equals(languageCode).count();
+    if (
+      imports.some(
+        (imp) =>
+          (imp.kind === 'dictionary' || imp.kind === 'names' || imp.kind === 'kanji') &&
+          (imp.entryCount ?? 0) > 0
+      )
+    ) {
+      return true;
+    }
+    const entryCount = await db.jmdictEntries
+      .where('languageCode')
+      .equals(languageCode)
+      .filter((r) => !r.kinds?.includes('sentences'))
+      .count();
     if (entryCount > 0) return true;
     // Fallback while background optimization is still backfilling legacy v2/v3 rows without languageCode
     if (languageCode === 'ja') {
-      const meta = await db.dictionaryMeta.get('ja').catch(() => null);
-      if (meta && meta.entryCount > 0) return true;
-      const sampleRow = await db.jmdictEntries.limit(1).toArray();
-      if (sampleRow.some((r) => !r.languageCode || r.languageCode === 'ja')) return true;
+      const sampleRows = await db.jmdictEntries
+        .filter((r) => (!r.languageCode || r.languageCode === 'ja') && !r.kinds?.includes('sentences'))
+        .limit(1)
+        .toArray();
+      if (sampleRows.length > 0) return true;
     }
     return false;
   } catch {
@@ -844,13 +863,16 @@ export async function hasImportedDictionary(languageCode = 'ja'): Promise<boolea
 export async function getDictionaryMeta(languageCode = 'ja'): Promise<DictionaryMetaItem | null> {
   try {
     const imports = await db.imports.where('languageCode').equals(languageCode).toArray();
-    if (imports.length > 0) {
-      const totalEntries = imports.reduce((acc, imp) => acc + imp.entryCount, 0);
-      const totalSize = imports.reduce((acc, imp) => acc + imp.fileSize, 0);
-      const latest = imports.sort((a, b) => b.date - a.date)[0];
+    const dictImports = imports.filter(
+      (imp) => imp.kind === 'dictionary' || imp.kind === 'names' || imp.kind === 'kanji'
+    );
+    if (dictImports.length > 0) {
+      const totalEntries = dictImports.reduce((acc, imp) => acc + imp.entryCount, 0);
+      const totalSize = dictImports.reduce((acc, imp) => acc + imp.fileSize, 0);
+      const latest = dictImports.sort((a, b) => b.date - a.date)[0];
       return {
         key: languageCode,
-        name: `${imports.length} installed pack${imports.length > 1 ? 's' : ''}`,
+        name: `${dictImports.length} installed pack${dictImports.length > 1 ? 's' : ''}`,
         entryCount: totalEntries,
         sizeBytes: totalSize,
         version: latest?.version || 'multi-pack',
@@ -858,7 +880,11 @@ export async function getDictionaryMeta(languageCode = 'ja'): Promise<Dictionary
         fileName: latest?.fileName,
       };
     }
-    const count = await db.jmdictEntries.where('languageCode').equals(languageCode).count();
+    const count = await db.jmdictEntries
+      .where('languageCode')
+      .equals(languageCode)
+      .filter((r) => !r.kinds?.includes('sentences'))
+      .count();
     if (count > 0) {
       return {
         key: languageCode,
@@ -1049,6 +1075,72 @@ export async function deleteImportInBatches(
     }
   }
 
+  // If this was a word-forms import, prune/delete its contributions from packForms
+  if (imp.kind === 'forms') {
+    const formRows = await db.packForms.where('languageCode').equals(imp.languageCode).toArray();
+    const remainingFormsImports = (
+      await db.imports.where('languageCode').equals(imp.languageCode).toArray()
+    ).filter((other) => other.importId !== importId && other.kind === 'forms');
+    const total = formRows.length;
+    const BATCH_SIZE = 2000;
+    let processed = 0;
+
+    for (let i = 0; i < total; i += BATCH_SIZE) {
+      const chunk = formRows.slice(i, i + BATCH_SIZE);
+      const keysToDelete: [string, string][] = [];
+      const toPut: PackFormItem[] = [];
+
+      for (const row of chunk) {
+        const hasTrackedImport = Array.isArray(row.importIds) && row.importIds.includes(importId);
+        if (!hasTrackedImport) {
+          // Legacy untracked packForms rows: only delete if no other forms imports exist and no importIds tracked
+          if (!row.importIds && remainingFormsImports.length === 0) {
+            keysToDelete.push([row.languageCode, row.form]);
+          }
+          continue;
+        }
+        const remainingIds = (row.importIds || []).filter((id) => id !== importId);
+        const nextByImp = { ...(row.lemmasByImport || {}) };
+        delete nextByImp[importId];
+        if (remainingIds.length === 0) {
+          keysToDelete.push([row.languageCode, row.form]);
+        } else {
+          const mergedLemmas = Array.from(
+            new Set(
+              Object.values(nextByImp)
+                .flat()
+                .map((l) => l.trim())
+                .filter(Boolean)
+            )
+          );
+          toPut.push({
+            languageCode: row.languageCode,
+            form: row.form,
+            lemmas: mergedLemmas.length > 0 ? mergedLemmas : row.lemmas,
+            importIds: remainingIds,
+            lemmasByImport: nextByImp,
+          });
+        }
+      }
+
+      await db.transaction('rw', [db.packForms], async () => {
+        if (keysToDelete.length > 0) {
+          await db.packForms.bulkDelete(keysToDelete);
+        }
+        if (toPut.length > 0) {
+          await db.packForms.bulkPut(toPut);
+        }
+      });
+
+      processed += chunk.length;
+      onProgress?.(Math.min(99, Math.round((processed / Math.max(1, total)) * 100)), processed, total);
+    }
+
+    await db.imports.delete(importId);
+    onProgress?.(100, total, total);
+    return;
+  }
+
   // Find all entries in jmdictEntries that reference this importId
   const entriesWithImport = await db.jmdictEntries
     .where('importIds')
@@ -1231,6 +1323,73 @@ export async function clearAllLanguageData(): Promise<void> {
     } catch (e) {
       console.warn('Could not clear kuromoji cache:', e);
     }
+  }
+}
+
+/**
+ * Returns true if an official vocabulary/CEFR/HSK/TOPIK/JLPT level list import
+ * is installed OR any imported dictionary entry for the language carries a level value.
+ */
+export async function hasOfficialLevelList(languageId: string): Promise<boolean> {
+  try {
+    const imps = await db.imports.where('languageCode').equals(languageId).toArray();
+    if (
+      imps.some(
+        (imp) =>
+          imp.kind === 'level' ||
+          imp.kind === 'jlpt' ||
+          imp.kind === 'kanji-levels' ||
+          imp.variant === 'levels' ||
+          imp.variant === 'cefr' ||
+          imp.variant === 'hsk' ||
+          imp.variant === 'topik' ||
+          Boolean(imp.hostedFileId && /(?:level|cefr|hsk|topik|jlpt)/i.test(imp.hostedFileId))
+      )
+    ) {
+      return true;
+    }
+
+    // Fast probe on a small sample of dictionary entries for this language
+    const sample = await db.jmdictEntries
+      .where('languageCode')
+      .equals(languageId)
+      .limit(200)
+      .toArray();
+    if (sample.some((e) => Boolean(e.jlptLevel && e.jlptLevel.trim()))) {
+      return true;
+    }
+
+    // Indexed lookup across distinct non-empty jlptLevel keys (usually < 25 distinct values)
+    const distinctLevels = (
+      await db.jmdictEntries.where('jlptLevel').above('').uniqueKeys()
+    ).filter((k): k is string => typeof k === 'string' && k.trim().length > 0);
+    if (distinctLevels.length === 0) return false;
+
+    const preferredPrefix =
+      languageId === 'zh'
+        ? /^HSK/i
+        : languageId === 'ko'
+        ? /^TOPIK/i
+        : languageId === 'ja'
+        ? /^N[1-5]$/i
+        : /^(A1|A2|B1|B2|C1|C2|CEFR)/i;
+    const ordered = [
+      ...distinctLevels.filter((l) => preferredPrefix.test(l.trim())),
+      ...distinctLevels.filter((l) => !preferredPrefix.test(l.trim())),
+    ];
+
+    for (const lvl of ordered) {
+      const hit = await db.jmdictEntries
+        .where('jlptLevel')
+        .equals(lvl)
+        .filter((e) => e.languageCode === languageId)
+        .first();
+      if (hit) return true;
+    }
+
+    return false;
+  } catch {
+    return false;
   }
 }
 

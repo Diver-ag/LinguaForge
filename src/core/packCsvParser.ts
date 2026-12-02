@@ -119,6 +119,11 @@ export interface ParsedFrequencyCsvRow {
   form?: string;
 }
 
+export interface ParsedFormCsvRow {
+  form: string;
+  lemma: string;
+}
+
 export function stripUtf8Bom(text: string): string {
   return text.replace(/^\uFEFF/, '');
 }
@@ -364,6 +369,14 @@ const ALL_KNOWN_PACK_HEADERS = new Set([
   'frequencyrank',
   'frequency_rank',
   'index',
+  'form',
+  'forms',
+  'surface',
+  'inflection',
+  'base',
+  'baseform',
+  'base_form',
+  'dictionary_form',
   'w',
   'r',
   'm',
@@ -878,6 +891,44 @@ export function extractFrequencyRowsFromTable(
       item.form = form;
     }
     out.push(item);
+  }
+  return out;
+}
+
+export function extractFormRowsFromTable(
+  table: ParsedDelimitedTable
+): ParsedFormCsvRow[] {
+  const normHeaders = table.headers.map(normalizeHeaderToken);
+  const used = new Set<number>();
+
+  let formCol = findHeaderIndex(
+    normHeaders,
+    ['form', 'surface', 'inflection', 'word', 'variant'],
+    used
+  );
+  if (formCol !== -1) used.add(formCol);
+
+  let lemmaCol = findHeaderIndex(
+    normHeaders,
+    ['lemma', 'base', 'baseform', 'base_form', 'dictionary_form', 'root', 'headword', 'target'],
+    used
+  );
+  if (lemmaCol !== -1) used.add(lemmaCol);
+
+  if (formCol === -1) {
+    formCol = lemmaCol === 0 ? 1 : 0;
+  }
+  if (lemmaCol === -1 && table.headers.length >= 2) {
+    lemmaCol = formCol === 0 ? 1 : 0;
+  }
+  if (lemmaCol < 0) return [];
+
+  const out: ParsedFormCsvRow[] = [];
+  for (const row of table.rows) {
+    const form = (row[formCol] || '').trim();
+    const lemma = (row[lemmaCol] || '').trim();
+    if (!form || !lemma) continue;
+    out.push({ form, lemma });
   }
   return out;
 }

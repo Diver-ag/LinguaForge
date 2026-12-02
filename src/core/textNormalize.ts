@@ -33,11 +33,71 @@ export function normalizeLookupKey(text: string, languageCode?: string): string 
     return nfc
       .replace(/\u0130/g, 'i')
       .replace(/I/g, 'ı')
-      .toLocaleLowerCase('tr-TR')
+      .toLocaleLowerCase('tr')
+      .replace(/i\u0307/g, 'i')
       .normalize('NFC');
   }
 
   return nfc.toLowerCase().normalize('NFC');
+}
+
+export const FOLD_FORM_PREFIX = '__fold__';
+
+/**
+ * Computes an accent-insensitive (diacritic-folded) lookup key from a normalized key.
+ * Strips combining diacritical marks after NFD decomposition while preserving Turkish ı.
+ */
+export function foldAccentInsensitive(text: string, languageCode?: string): string {
+  const norm = normalizeLookupKey(text, languageCode);
+  if (!norm) return '';
+  return norm
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC');
+}
+
+/**
+ * Generates capitalisation variants (exact, lowercase, TitleCase, UPPERCASE)
+ * respecting Turkish i/İ/I/ı rules when languageCode === 'tr'.
+ */
+export function collectCapitalisationVariants(text: string, languageCode?: string): string[] {
+  const exact = normalizeExactSpelling(text);
+  if (!exact) return [];
+  const apos = normalizeApostrophes(exact);
+  const lower = normalizeLookupKey(apos, languageCode);
+
+  const toTitle = (s: string): string => {
+    if (!s) return s;
+    const chars = Array.from(s);
+    const first =
+      languageCode === 'tr'
+        ? chars[0] === 'i'
+          ? 'İ'
+          : chars[0] === 'ı'
+          ? 'I'
+          : chars[0].toLocaleUpperCase('tr')
+        : chars[0].toUpperCase();
+    const rest =
+      languageCode === 'tr'
+        ? chars.slice(1).join('').toLocaleLowerCase('tr').replace(/i\u0307/g, 'i')
+        : chars.slice(1).join('').toLowerCase();
+    return `${first}${rest}`.normalize('NFC');
+  };
+
+  const upper =
+    languageCode === 'tr'
+      ? apos
+          .replace(/i/g, 'İ')
+          .replace(/ı/g, 'I')
+          .toLocaleUpperCase('tr')
+          .normalize('NFC')
+      : apos.toUpperCase().normalize('NFC');
+
+  const out = new Set<string>();
+  for (const v of [exact, apos, lower, toTitle(lower), upper]) {
+    if (v) out.add(v);
+  }
+  return Array.from(out);
 }
 
 /**
@@ -56,6 +116,24 @@ export function collectNormalizedForms(terms: string[], languageCode?: string): 
 
     const normalizedKey = normalizeLookupKey(exact, languageCode);
     if (normalizedKey) out.add(normalizedKey);
+  }
+  return Array.from(out);
+}
+
+/**
+ * Collects normalized lookup forms PLUS `__fold__`-prefixed accent-folded keys
+ * for O(1) indexed accent-insensitive dictionary lookup on non-Japanese packs.
+ */
+export function collectDictionaryForms(terms: string[], languageCode?: string): string[] {
+  const out = new Set<string>(collectNormalizedForms(terms, languageCode));
+  if (languageCode && languageCode !== 'ja') {
+    for (const raw of terms) {
+      if (!raw) continue;
+      const folded = foldAccentInsensitive(raw, languageCode);
+      if (folded) {
+        out.add(`${FOLD_FORM_PREFIX}${folded}`);
+      }
+    }
   }
   return Array.from(out);
 }

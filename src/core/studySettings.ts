@@ -56,7 +56,11 @@ export const DEVELOPER_SETTINGS_KEY = 'developerSettings';
 export const DEMO_SYNTHETIC_META_KEY = 'demoSyntheticMeta';
 
 export const DEFAULT_HOSTED_MANIFEST_URL =
-  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.2/manifest.json';
+  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.0/manifest.json';
+
+export const LEGACY_DEFAULT_HOSTED_MANIFEST_URLS = new Set<string>([
+  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.2/manifest.json',
+]);
 
 export interface DeveloperSettings {
   showDeveloperTools: boolean;
@@ -143,10 +147,13 @@ export async function getDeveloperSettings(): Promise<DeveloperSettings> {
       typeof val.hostedManifestUrl === 'string' && val.hostedManifestUrl.trim()
         ? val.hostedManifestUrl.trim()
         : DEFAULT_HOSTED_MANIFEST_URL;
+    const resolvedUrl = LEGACY_DEFAULT_HOSTED_MANIFEST_URLS.has(rawUrl)
+      ? DEFAULT_HOSTED_MANIFEST_URL
+      : rawUrl;
     return {
       showDeveloperTools: Boolean(val.showDeveloperTools),
       includeDemoData: Boolean(val.includeDemoData),
-      hostedManifestUrl: rawUrl,
+      hostedManifestUrl: resolvedUrl,
     };
   } catch {
     return { ...DEFAULT_DEVELOPER_SETTINGS };

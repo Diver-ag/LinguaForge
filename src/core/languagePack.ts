@@ -50,7 +50,7 @@ export interface DictionaryEntry {
   priorityBadge?: string;
   isSampleFallback?: boolean;
   allEntries?: DictionaryEntry[];
-  sourceKind?: 'dictionary' | 'names' | 'kanji' | 'kanji-levels' | 'sentences' | 'jlpt' | 'frequency' | 'other';
+  sourceKind?: 'dictionary' | 'names' | 'kanji' | 'kanji-levels' | 'sentences' | 'jlpt' | 'frequency' | 'level' | 'forms' | 'other';
   sourceName?: string;
   importIds?: string[];
   groupedResults?: {
@@ -65,6 +65,9 @@ export interface DictionaryEntry {
   grammarNotes?: string[];
   conjugatedForm?: string;
   inflectedSurface?: string;
+  isFormMatch?: boolean;
+  isStemmerFallback?: boolean;
+  removedEndings?: string[];
   grammarSuffix?: string;
   grammarMeaning?: string;
   grammarSteps?: GrammarStep[];
@@ -96,6 +99,7 @@ export interface Token {
   grammarSteps?: GrammarStep[];
   components?: GrammarComponent[];
   morphTag?: 'deriv-suffix' | 'na-adj-stem' | 'vs-noun' | 'particle' | 'copula';
+  isProperNoun?: boolean;
 }
 
 export interface DifficultyLevelSystem {
@@ -159,7 +163,7 @@ export interface LanguagePack {
 
   // Core functions
   tokenize(text: string): Promise<Token[]>;
-  lookup(word: string, lemma?: string): Promise<DictionaryEntry | null>;
+  lookup(word: string, lemma?: string, options?: { properNoun?: boolean }): Promise<DictionaryEntry | null>;
   searchDictionary(query: string, limit?: number): Promise<DictionaryEntry[]>;
   getFrequency(word: string): number | null;
   getLevel(word: string): string | null;

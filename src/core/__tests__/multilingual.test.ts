@@ -6,8 +6,12 @@ import { mapFrequencyRankToLevel, packSupportsRuby } from '../languagePack';
 import { getAllLanguagePacks, getLanguagePack } from '../../packs/registry';
 import {
   buildMandarinPinyinSegments,
+  deduplicateMeaningVariations,
   explainMultilingualInflection,
+  getCachedTurkishCandidates,
 } from '../../packs/multilingualPack';
+import { firstKnownLemma, turkishCandidates } from '../turkishStemmer';
+import { formatEntryChipLabel } from '../../features/reader/WordPopup';
 import {
   deinflectJapanese,
   explainJapaneseInflection,
@@ -95,9 +99,9 @@ async function runTests() {
     'Buch'
   );
 
-  // French & Italian apostrophe elision handling
+  // French & Italian apostrophe elision handling (tappable elision prefixes + FR hyphen splitting + IT clitics)
   const frPack = getLanguagePack('fr');
-  const frText = "C'est l'arbre que j'aime beaucoup.";
+  const frText = "C'est l'arbre que j'aime beaucoup. Est-ce que peux-tu dis-moi allez-vous qu'est-ce?";
   const frTokens = await frPack.tokenize(frText);
   for (const tok of frTokens) {
     assert.equal(
@@ -106,16 +110,50 @@ async function runTests() {
       `French token offset mismatch for "${tok.surface}"`
     );
   }
-  assert.ok(frTokens.some((t) => t.surface.toLowerCase() === "l'" && !t.isWord));
+  assert.ok(frTokens.some((t) => t.surface.toLowerCase() === "l'" && t.isWord && !t.isPunctuation));
+  assert.ok(frTokens.some((t) => t.surface.toLowerCase() === "j'" && t.isWord && !t.isPunctuation));
   assert.ok(frTokens.some((t) => t.surface === 'arbre' && t.isWord));
-  assert.equal(await frPack.lookup("l'"), null, 'Elision prefix must never trigger homonym lookup');
+  assert.ok(frTokens.some((t) => t.surface === 'peux' && t.isWord));
+  assert.ok(frTokens.some((t) => t.surface === 'tu' && t.isWord));
+  assert.ok(frTokens.some((t) => t.surface === 'dis' && t.isWord));
+  assert.ok(frTokens.some((t) => t.surface === 'moi' && t.isWord));
+  assert.ok(frTokens.some((t) => t.surface === 'allez' && t.isWord));
+  assert.ok(frTokens.some((t) => t.surface === 'vous' && t.isWord));
+  assert.ok(frTokens.some((t) => t.surface.toLowerCase() === "qu'" && t.isWord));
+
+  const frL = await frPack.lookup("l'");
+  assert.ok(frL && frL.word === 'le', 'French elision l\' must map to article le');
+  assert.deepEqual(frL.meanings, ['elided form of le/la: the']);
+  assert.equal(frL.allEntries?.length, 1);
+  const frJ = await frPack.lookup("j'");
+  assert.ok(frJ && frJ.word === 'je', 'French elision j\' must map to je');
+  assert.deepEqual(frJ.meanings, ['elided form of je: I']);
 
   const itPack = getLanguagePack('it');
-  const itTokens = await itPack.tokenize("Bevo l'acqua fresca.");
-  assert.ok(itTokens.some((t) => t.surface.toLowerCase() === "l'" && !t.isWord));
+  const itText = "Bevo l'acqua fresca, dov'è dammi.";
+  const itTokens = await itPack.tokenize(itText);
+  for (const tok of itTokens) {
+    assert.equal(
+      itText.slice(tok.startIndex, tok.endIndex),
+      tok.surface,
+      `Italian token offset mismatch for "${tok.surface}"`
+    );
+  }
+  assert.ok(itTokens.some((t) => t.surface.toLowerCase() === "l'" && t.isWord && !t.isPunctuation));
+  assert.ok(itTokens.some((t) => t.surface.toLowerCase() === "dov'" && t.isWord && !t.isPunctuation));
   assert.ok(itTokens.some((t) => t.surface === 'acqua' && t.isWord));
-  assert.equal(await itPack.lookup("l'"), null, 'Italian elision prefix must never trigger lookup');
-  console.log('PASS: Intl.Segmenter offsets, Cloze sentence offsets, and FR/IT non-lookupable elision prefixes');
+  assert.ok(itTokens.some((t) => t.surface === 'dammi' && t.isWord), 'Italian clitic "dammi" must stay single token');
+
+  const itL = await itPack.lookup("l'");
+  assert.ok(
+    itL && (itL.word === 'lo' || itL.word === 'la'),
+    'Italian elision l\' must map to article lo/la'
+  );
+  assert.deepEqual(itL.meanings, ['elided form of lo/la: the']);
+  assert.equal(itL.allEntries?.length, 1);
+  const itDov = await itPack.lookup("dov'");
+  assert.ok(itDov && itDov.word === 'dove', 'Italian elision dov\' must map to dove');
+  console.log('PASS: Intl.Segmenter offsets, Cloze offsets, FR/IT tappable elisions, and FR hyphen splitting');
 
   // 3. Morphological normalization & inflected word lookup across languages
   const deVerb = await dePack.lookup('gelernt');
@@ -423,7 +461,8 @@ async function runTests() {
     const zhSimplifiedLookup = await zhPack.lookup('图书馆');
     assert.ok(zhSimplifiedLookup);
     assert.equal(zhSimplifiedLookup.meanings[0], 'library');
-    assert.equal(zhSimplifiedLookup.level, 'HSK 1');
+    assert.equal(zhSimplifiedLookup.level, undefined, 'Frequency rank must NOT invent HSK level without official list');
+    assert.equal(zhSimplifiedLookup.frequencyBand, 'Top 1,000');
 
     const zhTraditionalLookup = await zhPack.lookup('圖書館');
     assert.ok(zhTraditionalLookup, 'Traditional form t should resolve to the dictionary entry');
@@ -431,7 +470,8 @@ async function runTests() {
 
     const zhStationLookup = await zhPack.lookup('火车站');
     assert.ok(zhStationLookup);
-    assert.equal(zhStationLookup.level, 'HSK 2');
+    assert.equal(zhStationLookup.level, undefined, 'Frequency rank must NOT invent HSK level without official list');
+    assert.equal(zhStationLookup.frequencyBand, 'Top 2,000');
 
     // Mandarin forward longest-dictionary-match keeps multi-char CC-CEDICT compounds grouped
     const zhCompoundText = '我在图书馆和火车站学习中文。';
@@ -454,15 +494,20 @@ async function runTests() {
     assert.ok(ptInflectedLookup && ptInflectedLookup.word === 'falar');
     assert.equal(ptInflectedLookup.inflectedSurface, 'falávamos');
 
-    // Spanish v2 standalone homonym + forms ("como" -> direct "como" entry + formOf: ["comer"], and "comiendo" -> "comer")
+    // Spanish v2 standalone homonym + forms ("como" -> direct "como" entry #1 + promoted "comer" form chip #2)
     await installLanguagePack('es', { mode: 'cloud-strict' });
     const esComiendo = await esPack.lookup('comiendo');
     assert.ok(esComiendo && esComiendo.word === 'comer');
+    assert.equal(esComiendo.isFormMatch, true);
     const esHomonym = await esPack.lookup('como');
     assert.ok(esHomonym && esHomonym.word === 'como');
+    assert.equal(Boolean(esHomonym.isFormMatch), false);
     assert.ok(
-      esHomonym.formOf && esHomonym.formOf.some((f) => f.lemma === 'comer'),
-      'Standalone homonym "como" must also include formOf link to "comer"'
+      esHomonym.allEntries &&
+        esHomonym.allEntries.some(
+          (e) => e.word === 'comer' && e.isFormMatch === true && e.inflectedSurface === 'como'
+        ),
+      'Standalone homonym "como" must promote "comer" as its own form-match entry chip'
     );
 
     // cloud-strict must throw cleanly on missing pack/404 so UI displays Error + Retry
@@ -654,8 +699,9 @@ async function runTests() {
   assert.match(esComiendo3c.grammarMeaning || '', /gerund/i);
 
   const esComo3c = await esPack3c.lookup('como');
-  assert.ok(esComo3c?.formOf && esComo3c.formOf[0].grammarMeaning);
-  assert.match(esComo3c.formOf[0].grammarMeaning || '', /1st-person singular/i);
+  const esComoForm3c = esComo3c?.allEntries?.find((e) => e.word === 'comer' && e.isFormMatch);
+  assert.ok(esComoForm3c && esComoForm3c.grammarMeaning);
+  assert.match(esComoForm3c.grammarMeaning || '', /1st-person singular/i);
 
   const frExp = explainMultilingualInflection('fr', 'faisant', {
     word: 'faire',
@@ -954,7 +1000,300 @@ async function runTests() {
   assert.equal(restoredDev.includeDemoData, false);
   console.log('PASS: Backup & restore preserves installedLanguagePacks, activeLanguageId, manifestUrl, and Developer Options');
 
-  console.log('ALL PHASE 3A + 3B + 3C + 3D MULTILINGUAL TESTS PASSED');
+  // 9. Non-Japanese 4-tier lookup order: (a) exact -> (b) forms ordered by frequency -> (c) unique accent-insensitive -> (d) capitalisation
+  await importCustomLanguageJsonOrCsv(
+    'fr',
+    [
+      'word,reading,meaning,pos,level',
+      'être,,to be,verb,',
+      'suivre,,to follow,verb,',
+      'café,,coffee; cafe,noun,',
+      'pâte,,pasta; dough,noun,',
+      'pâté,,pate,noun,',
+      'Berlin,,capital of Germany,proper noun,',
+    ].join('\n'),
+    'dictionary',
+    'fr-4tier-dict.csv'
+  );
+  await importCustomLanguageJsonOrCsv(
+    'fr',
+    'word,rank\nêtre,15\nsuivre,420\ncafé,650\n',
+    'frequency',
+    'fr-4tier-freq.csv'
+  );
+  await importCustomLanguageJsonOrCsv(
+    'fr',
+    'form,lemma\nsuis,suivre\nsuis,être\n',
+    'forms',
+    'fr-4tier-forms.csv'
+  );
+
+  // (b) Multiple lemmas from forms ordered most frequent first ("être" rank 15 before "suivre" rank 420)
+  const suisHit = await frPack.lookup('suis');
+  assert.ok(suisHit, 'Forms table should resolve "suis"');
+  assert.equal(suisHit.word, 'être', 'Most frequent lemma ("être" #15) should come first');
+  assert.equal(suisHit.inflectedSurface, 'suis');
+  assert.ok(suisHit.allEntries && suisHit.allEntries.length >= 2);
+  assert.equal(suisHit.allEntries[0].word, 'être');
+  assert.equal(suisHit.allEntries[1].word, 'suivre');
+
+  // (c) Accent-insensitive unique match ("cafe" -> "café"), whereas ambiguous "pate" ("pâte" & "pâté") does NOT guess!
+  const cafeHit = await frPack.lookup('cafe');
+  assert.ok(cafeHit && cafeHit.word === 'café', 'Unique accent-insensitive match "cafe" -> "café" must succeed');
+  const ambiguousPate = await frPack.lookup('pate');
+  assert.equal(ambiguousPate, null, 'Ambiguous accent-insensitive match ("pâte" vs "pâté") must not match');
+
+  // (d) Capitalisation variants ("berlin" -> "Berlin", "CAFE" -> "café")
+  const berlinHit = await frPack.lookup('berlin');
+  assert.ok(berlinHit && berlinHit.word === 'Berlin');
+  const cafeCapsHit = await frPack.lookup('CAFÉ');
+  assert.ok(cafeCapsHit && cafeCapsHit.word === 'café');
+
+  console.log('PASS: Non-Japanese 4-tier lookup order (exact, forms sorted by frequency, unique fold, capitalisation)');
+
+  // 10. Popup entries polish: chip labels, duplicate merging across imports, promoted forms ranked after direct matches, sentence variation deduplication
+  assert.deepEqual(
+    deduplicateMeaningVariations(['the (masculine singular)', 'the (feminine singular)', 'the (before vowel)'], 'fr'),
+    ['the (masculine singular)']
+  );
+  assert.deepEqual(
+    deduplicateMeaningVariations(['It is raining today.', 'It is raining today'], 'en'),
+    ['It is raining today.']
+  );
+  assert.deepEqual(
+    deduplicateMeaningVariations(['house', 'home', 'dwelling, residence'], 'fr'),
+    ['house', 'home', 'dwelling, residence']
+  );
+
+  // Import duplicate "tu" entries from two separate imports + "taire" (higher frequency!) linked via forms
+  const impA = await importCustomLanguageJsonOrCsv(
+    'fr',
+    [
+      'word,reading,meaning,pos,level',
+      'tu,,you; you (singular),Pronoun,',
+      'taire,,to keep quiet; to silence,Verb,',
+    ].join('\n'),
+    'dictionary',
+    'fr-dup-a.csv'
+  );
+  const impB = await importCustomLanguageJsonOrCsv(
+    'fr',
+    [
+      'word,reading,meaning,pos,level',
+      'Tu,,you,pronoun,',
+    ].join('\n'),
+    'dictionary',
+    'fr-dup-b.csv'
+  );
+  await importCustomLanguageJsonOrCsv(
+    'fr',
+    'word,rank\ntaire,5\ntu,250\n',
+    'frequency',
+    'fr-tu-taire-freq.csv'
+  );
+  await importCustomLanguageJsonOrCsv(
+    'fr',
+    'form,lemma\ntu,taire\n',
+    'forms',
+    'fr-tu-taire-forms.csv'
+  );
+
+  const tuLookup = await frPack.lookup('tu');
+  assert.ok(tuLookup);
+  assert.equal(tuLookup.word, 'tu', 'Direct match "tu" must rank before form match "taire" even when "taire" is more frequent');
+  assert.equal(Boolean(tuLookup.isFormMatch), false);
+  const tuEntries = tuLookup.allEntries || [];
+  // Duplicate "tu" across fr-dup-a.csv and fr-dup-b.csv must merge into 1 direct entry + 1 form entry ("taire")
+  assert.equal(tuEntries.length, 2, `Expected 2 merged entries ("tu" + "taire"), got ${tuEntries.length}`);
+  assert.ok(
+    tuEntries[0].importIds &&
+      tuEntries[0].importIds.includes(impA.importId) &&
+      tuEntries[0].importIds.includes(impB.importId),
+    'Merged duplicate entry must retain both importIds for Developer Options'
+  );
+  assert.equal(tuEntries[1].word, 'taire');
+  assert.equal(tuEntries[1].isFormMatch, true);
+  assert.equal(tuEntries[1].inflectedSurface, 'tu');
+
+  // Verify entry chip formatting labels
+  assert.equal(
+    formatEntryChipLabel(tuEntries[0], 'tu', 'fr', false),
+    'tu · pronoun · you'
+  );
+  assert.equal(
+    formatEntryChipLabel(tuEntries[1], 'tu', 'fr', false),
+    'taire · verb, form: tu'
+  );
+  assert.equal(
+    formatEntryChipLabel(tuEntries[0], 'tu', 'fr', true),
+    'pronoun · you'
+  );
+
+  console.log('PASS: Popup entry polish (chip descriptors, duplicate merge, promoted forms ranking, sentence/elision cleanup)');
+
+  // 11. Turkish suffix handling (fallback only), apostrophe splits, İ/I/ı/i normalization, and caching
+  const gidiyorumCands = turkishCandidates('gidiyorum');
+  assert.ok(gidiyorumCands.length > 0);
+  const gidiyorumGitmek = gidiyorumCands.find((c) => c.lemma === 'gitmek');
+  assert.ok(gidiyorumGitmek, 'gitmek must appear in turkishCandidates("gidiyorum")');
+  assert.equal(gidiyorumGitmek.steps, 2);
+  assert.deepEqual(gidiyorumGitmek.via, ['iyor', 'um']);
+  assert.equal(gidiyorumGitmek.kind, 'verb');
+
+  assert.ok(turkishCandidates('kitabı').some((c) => c.lemma === 'kitap'));
+  assert.ok(turkishCandidates('çocuğu').some((c) => c.lemma === 'çocuk'));
+  assert.ok(turkishCandidates('ağzı').some((c) => c.lemma === 'ağız'));
+  assert.ok(turkishCandidates('burnu').some((c) => c.lemma === 'burun'));
+  assert.ok(turkishCandidates('başlıyor').some((c) => c.lemma === 'başlamak'));
+  assert.ok(turkishCandidates('diyor').some((c) => c.lemma === 'demek'));
+  assert.ok(turkishCandidates('yiyor').some((c) => c.lemma === 'yemek'));
+  assert.ok(turkishCandidates('bana').some((c) => c.lemma === 'ben'));
+  assert.ok(turkishCandidates("Ankara'da").some((c) => c.lemma === 'ankara'));
+  assert.equal(
+    firstKnownLemma('gidiyorum', (l) => l === 'gitmek')?.lemma,
+    'gitmek'
+  );
+
+  // Verify in-memory cache returns identical array instance across Turkish casing variants,
+  // and keeps properNoun: true separate from normal suffix stripping
+  const cachedTr1 = getCachedTurkishCandidates('Gidiyorum');
+  const cachedTr2 = getCachedTurkishCandidates('gidiyorum');
+  assert.equal(cachedTr1, cachedTr2, 'Turkish stemmer cache must reuse cached candidates per normalized word');
+
+  const properOnly = turkishCandidates('Mehmet', { properNoun: true });
+  assert.deepEqual(properOnly, [
+    { lemma: 'mehmet', steps: 0, via: [], kind: 'noun', stem: 'mehmet' },
+  ]);
+  const cachedProper = getCachedTurkishCandidates('Okula', { properNoun: true });
+  const cachedNormal = getCachedTurkishCandidates('Okula');
+  assert.equal(cachedProper.length, 1);
+  assert.ok(cachedNormal.length > 1, 'Normal cache entry must remain separate from properNoun cache entry');
+
+  // Verify Reader apostrophe splitting, sentence-aware proper noun detection & case-ending lookup
+  const trText = "Ankara'da yaşıyorum ve İstanbul’dan geldim. Okula gidiyorum. Bugün Mehmet Okula gitti.";
+  const trTokens = await trPack.tokenize(trText);
+  const trWords = trTokens.filter((t) => t.isWord);
+  assert.deepEqual(
+    trWords.map((t) => t.surface),
+    ['Ankara', "'da", 'yaşıyorum', 've', 'İstanbul', '’dan', 'geldim', 'Okula', 'gidiyorum', 'Bugün', 'Mehmet', 'Okula', 'gitti']
+  );
+  for (const tok of trTokens) {
+    assert.equal(trText.slice(tok.startIndex, tok.endIndex), tok.surface);
+  }
+  assert.equal(trWords[0].isProperNoun, true, 'Part before apostrophe (Ankara) is always treated as proper noun');
+  assert.equal(Boolean(trWords[1].isProperNoun), false, 'Case suffix token is not a proper noun');
+  assert.equal(trWords[4].isProperNoun, true, 'Part before apostrophe (İstanbul) is treated as proper noun');
+  assert.equal(Boolean(trWords[7].isProperNoun), false, 'Capitalized first word of sentence (Okula) is not treated as proper noun');
+  assert.equal(Boolean(trWords[9].isProperNoun), false, 'Capitalized first word of sentence (Bugün) is not treated as proper noun');
+  assert.equal(trWords[10].isProperNoun, true, 'Mid-sentence capitalized word (Mehmet) is treated as proper noun');
+  assert.equal(trWords[11].isProperNoun, true, 'Mid-sentence capitalized word (Okula) is treated as proper noun');
+
+  const caseLookups: Array<[string, string]> = [
+    ["'da", 'locative (in, at)'],
+    ["'dan", 'ablative (from)'],
+    ["'ya", 'dative (to)'],
+    ["'nın", 'genitive (of)'],
+    ["'yı", 'accusative (object marker)'],
+    ["'yla", 'instrumental (with)'],
+  ];
+  for (const [suf, expectedMeaning] of caseLookups) {
+    const sufEntry = await trPack.lookup(suf);
+    assert.ok(sufEntry, `Case suffix ${suf} should resolve`);
+    assert.equal(sufEntry.meanings[0], expectedMeaning);
+    assert.deepEqual(sufEntry.partsOfSpeech, ['Case ending']);
+    assert.equal(sufEntry.isSampleFallback, false);
+  }
+
+  // Verify Turkish lookup order: (a) exact -> (b) forms -> (c) turkishCandidates (up to 3, one per lemma) -> (d) null
+  await db.jmdictEntries.where('languageCode').equals('tr').delete();
+  await db.packForms.where('languageCode').equals('tr').delete();
+  await db.imports.where('languageCode').equals('tr').delete();
+
+  await importCustomLanguageJsonOrCsv(
+    'tr',
+    [
+      'word,reading,meaning,pos,level',
+      'gitmek,,to go,verb,A1',
+      'başlamak,,to begin,verb,A1',
+      'İstanbul,,Istanbul,proper noun,',
+      'ışık,,light,noun,A1',
+      'okumak,,to read,verb,A1',
+      'okul,,school,noun,A1',
+      'ok,,arrow,noun,A2',
+      'okmak,,hypothetical verb,verb,C1',
+      'özel,,special (exact),adjective,A2',
+      'öz,,essence,noun,B2',
+      'yazı,,writing (forms target),noun,A2',
+    ].join('\n'),
+    'dictionary',
+    'tr-stemmer-order.csv'
+  );
+  await importCustomLanguageJsonOrCsv(
+    'tr',
+    'form,lemma\nyazım,yazı\n',
+    'forms',
+    'tr-stemmer-forms.csv'
+  );
+
+  // (a) Exact match wins over stemmer ("özel" exists directly, don't stem to "öz")
+  const exactTrHit = await trPack.lookup('ÖZEL');
+  assert.ok(exactTrHit && exactTrHit.word === 'özel');
+  assert.equal(Boolean(exactTrHit.isStemmerFallback), false);
+
+  // Turkish İ/I/ı/i normalization
+  const istanbulHit = await trPack.lookup('istanbul');
+  assert.ok(istanbulHit && istanbulHit.word === 'İstanbul');
+  const istanbulProperHit = await trPack.lookup('İstanbul', undefined, { properNoun: true });
+  assert.ok(istanbulProperHit && istanbulProperHit.word === 'İstanbul', 'Exact proper noun match still resolves');
+
+  const isikHit = await trPack.lookup('IŞIKTAN');
+  assert.ok(isikHit && isikHit.word === 'ışık');
+  assert.equal(isikHit.isStemmerFallback, true);
+  assert.deepEqual(isikHit.removedEndings, ['tan']);
+
+  // Proper noun is looked up exactly and never suffix-stripped
+  const properNoStrip = await trPack.lookup('Okula', undefined, { properNoun: true });
+  assert.equal(properNoStrip, null, 'Proper noun Okula must NOT suffix-strip to okul');
+
+  // (b) Forms table wins over stemmer ("yazım" -> "yazı" via forms, not "yaz" via stemmer)
+  const formsTrHit = await trPack.lookup('yazım');
+  assert.ok(formsTrHit && formsTrHit.word === 'yazı');
+  assert.equal(formsTrHit.isFormMatch, true);
+  assert.equal(Boolean(formsTrHit.isStemmerFallback), false);
+
+  // (c) Stemmer fallback single match with removedEndings & inflectedSurface
+  const gidiyordumHit = await trPack.lookup('gidiyordum');
+  assert.ok(gidiyordumHit && gidiyordumHit.word === 'gitmek');
+  assert.equal(gidiyordumHit.isStemmerFallback, true);
+  assert.equal(gidiyordumHit.inflectedSurface, 'gidiyordum');
+  assert.deepEqual(gidiyordumHit.removedEndings, ['iyor', 'du', 'm']);
+
+  const basliyorumHit = await trPack.lookup('başlıyorum');
+  assert.ok(basliyorumHit && basliyorumHit.word === 'başlamak');
+  assert.equal(basliyorumHit.isStemmerFallback, true);
+  assert.equal(basliyorumHit.inflectedSurface, 'başlıyorum');
+  assert.deepEqual(basliyorumHit.removedEndings, ['ıyor', 'um']);
+
+  // (c) Stemmer fallback keeps up to 3 existing candidates, one per lemma, in turkishCandidates() order, labelled "possible"
+  const okulaHit = await trPack.lookup('okula');
+  assert.ok(okulaHit && okulaHit.allEntries);
+  assert.equal(okulaHit.allEntries.length, 3, 'Must cap stemmer fallback candidates at 3');
+  assert.deepEqual(
+    okulaHit.allEntries.map((e) => e.word),
+    ['okul', 'okumak', 'ok'],
+    'Must preserve exact turkishCandidates() order, one per lemma'
+  );
+  for (const candEntry of okulaHit.allEntries) {
+    assert.equal(candEntry.isStemmerFallback, true);
+    assert.match(formatEntryChipLabel(candEntry, 'okula', 'tr', false), /possible/);
+  }
+
+  // (d) No candidate matches -> returns null (Popup shows "No definition found")
+  const unknownTr = await trPack.lookup('bilinmeyensozcukler');
+  assert.equal(unknownTr, null);
+
+  console.log('PASS: Turkish stemmer fallback, proper noun exact-only handling, up-to-3 cap, popup labels, apostrophe split, İ/I/ı/i normalization, and cache');
+  console.log('ALL PHASE 3A + 3B + 3C + 3D + FORMS + POLISH + TR STEMMER TESTS PASSED');
 }
 
 runTests().catch((err) => {

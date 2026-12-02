@@ -5,7 +5,11 @@ import { getInstalledLanguageIds } from '../core/packManager';
 import { logEvent } from '../core/eventLogger';
 import { DEFAULT_GEMINI_MODEL, getStoredModel, setStoredModel } from '../ai/gemini';
 
+import type { ZhPinyinMode } from '../core/pinyinUtils';
+export type { ZhPinyinMode };
+
 export type FuriganaMode = 'always' | 'hover' | 'never';
+export type KoRomanizationMode = 'rr' | 'off';
 export type FontSize = 'sm' | 'md' | 'lg' | 'xl';
 export type AppTheme = 'dark' | 'light' | 'system';
 
@@ -14,6 +18,9 @@ interface AppState {
   installedLanguageIds: string[];
   theme: AppTheme;
   furiganaMode: FuriganaMode;
+  zhPinyinMode: ZhPinyinMode;
+  zhToneColors: boolean;
+  koRomanizationMode: KoRomanizationMode;
   colorCodingEnabled: boolean;
   jlptUnderlineEnabled: boolean;
   fontSize: FontSize;
@@ -29,6 +36,9 @@ interface AppState {
   refreshInstalledLanguages: () => Promise<void>;
   setTheme: (theme: AppTheme) => Promise<void>;
   setFuriganaMode: (mode: FuriganaMode) => Promise<void>;
+  setZhPinyinMode: (mode: ZhPinyinMode) => Promise<void>;
+  setZhToneColors: (enabled: boolean) => Promise<void>;
+  setKoRomanizationMode: (mode: KoRomanizationMode) => Promise<void>;
   setColorCodingEnabled: (enabled: boolean) => Promise<void>;
   setJlptUnderlineEnabled: (enabled: boolean) => Promise<void>;
   setFontSize: (size: FontSize) => Promise<void>;
@@ -45,6 +55,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   installedLanguageIds: ['ja'],
   theme: (typeof localStorage !== 'undefined' && (localStorage.getItem('linguaforge_theme') as AppTheme)) || 'system',
   furiganaMode: 'always',
+  zhPinyinMode: 'marks',
+  zhToneColors: false,
+  koRomanizationMode: 'off',
   colorCodingEnabled: true,
   jlptUnderlineEnabled: false,
   fontSize: 'md',
@@ -94,6 +107,24 @@ export const useAppStore = create<AppState>((set, get) => ({
     await logEvent('furigana_mode_changed', { mode });
   },
 
+  setZhPinyinMode: async (mode: ZhPinyinMode) => {
+    set({ zhPinyinMode: mode });
+    await db.settings.put({ key: 'zhPinyinMode', value: mode });
+    await logEvent('zh_pinyin_mode_changed', { mode });
+  },
+
+  setZhToneColors: async (enabled: boolean) => {
+    set({ zhToneColors: enabled });
+    await db.settings.put({ key: 'zhToneColors', value: enabled });
+    await logEvent('zh_tone_colors_changed', { enabled });
+  },
+
+  setKoRomanizationMode: async (mode: KoRomanizationMode) => {
+    set({ koRomanizationMode: mode });
+    await db.settings.put({ key: 'koRomanizationMode', value: mode });
+    await logEvent('ko_romanization_mode_changed', { mode });
+  },
+
   setColorCodingEnabled: async (enabled: boolean) => {
     set({ colorCodingEnabled: enabled });
     await db.settings.put({ key: 'colorCodingEnabled', value: enabled });
@@ -128,6 +159,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const langSetting = await db.settings.get('activeLanguageId');
       const themeSetting = await db.settings.get('theme');
       const furiganaSetting = await db.settings.get('furiganaMode');
+      const zhPinyinSetting = await db.settings.get('zhPinyinMode');
+      const zhToneColorsSetting = await db.settings.get('zhToneColors');
+      const koRomanizationSetting = await db.settings.get('koRomanizationMode');
       const colorSetting = await db.settings.get('colorCodingEnabled');
       const jlptUnderlineSetting = await db.settings.get('jlptUnderlineEnabled');
       const fontSetting = await db.settings.get('fontSize');
@@ -137,6 +171,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       const activeLang = langSetting?.value || 'ja';
       const activeTheme: AppTheme = (themeSetting?.value || localTheme || 'system') as AppTheme;
       const activeFurigana = furiganaSetting?.value || 'always';
+      const activeZhPinyin: ZhPinyinMode =
+        zhPinyinSetting?.value === 'numbers' || zhPinyinSetting?.value === 'off'
+          ? zhPinyinSetting.value
+          : 'marks';
+      const activeZhToneColors = Boolean(zhToneColorsSetting?.value);
+      const activeKoRomanization: KoRomanizationMode =
+        koRomanizationSetting?.value === 'rr' ? 'rr' : 'off';
       const activeColor = colorSetting?.value !== undefined ? colorSetting.value : true;
       const activeJlptUnderline = jlptUnderlineSetting?.value !== undefined ? jlptUnderlineSetting.value : false;
       const activeFont = fontSetting?.value || 'md';
@@ -145,6 +186,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeLanguageId: activeLang,
         theme: activeTheme,
         furiganaMode: activeFurigana,
+        zhPinyinMode: activeZhPinyin,
+        zhToneColors: activeZhToneColors,
+        koRomanizationMode: activeKoRomanization,
         colorCodingEnabled: activeColor,
         jlptUnderlineEnabled: activeJlptUnderline,
         fontSize: activeFont,

@@ -76,8 +76,9 @@ async function runTests() {
   assert.ok(freqDirect);
   assert.equal(freqDirect.rank, 450);
 
-  // Even before dictionary import, bare elision starter "l'" must stay null
-  assert.equal(await frPack.lookup("l'"), null);
+  // Before dictionary import, tappable elision "l'" resolves to full article fallback ("le"/"la")
+  const preElision = await frPack.lookup("l'");
+  assert.ok(preElision && (preElision.word === 'le' || preElision.word === 'la'));
   console.log('PASS: Standalone frequency table stores ranks before any dictionary exists');
 
   // 4. General CSV dictionary import for French (multiline quoted cells, empty reading/level, "; " meanings, ", " pos)
@@ -117,11 +118,18 @@ async function runTests() {
   assert.deepEqual(arbreHit.partsOfSpeech, ['noun']);
   assert.equal(arbreHit.frequencyRank, 450);
 
-  // Explicit user-imported "l'" (ASCII) resolves curly "l’" in DB while unimported Italian "l'" stays null
+  // Explicit user-imported "l'" (ASCII) resolves curly "l’" in DB while unimported Italian "l'" resolves Italian article elision fallback
   const frElisionHit = await frPack.lookup("l'");
   assert.ok(frElisionHit, 'User-imported French elision headword should resolve');
   assert.equal(frElisionHit.word, 'l\u2019');
-  assert.equal(await getLanguagePack('it').lookup("l'"), null, 'Italian unimported elision remains null');
+  const itElisionFallback = await getLanguagePack('it').lookup("l'");
+  assert.ok(
+    itElisionFallback &&
+      (itElisionFallback.word === 'lo' ||
+        itElisionFallback.word === 'la' ||
+        itElisionFallback.word === 'il'),
+    'Italian unimported elision should resolve to article lo/la/il'
+  );
   console.log('PASS: General CSV dictionary import, normalized casing/apostrophe lookup, and standalone frequency merge');
 
   // 5. Importing frequency AFTER a Turkish TSV (gzipped & zipped) + Turkish I/i/İ/ı matching

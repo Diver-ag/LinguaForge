@@ -36,6 +36,7 @@ import {
   storePackFormsInBatches,
   type RawPackEntryInput,
 } from './packManager';
+import { isJmdictSimplifiedPayload } from './packImportEngine';
 import {
   BUNDLED_PACK_CATEGORY_LABELS,
   detectCategoryColumnMapping,
@@ -315,6 +316,8 @@ export function classifyDiscoveredPackPath(
   let category: BundledPackCategory = 'core-dict';
   if (/kanji|jlpt/i.test(lowerFile)) {
     category = 'kanji-levels';
+  } else if (/jmdict/i.test(lowerFile)) {
+    category = /common/i.test(lowerFile) ? 'common-dict' : 'core-dict';
   } else if (/example|tatoeba|sentence/i.test(lowerFile)) {
     category = 'examples';
   } else if (/freq/i.test(lowerFile)) {
@@ -1857,6 +1860,7 @@ async function importFrequencyBundle(
     const entriesByForm = new Map<string, JmdictEntryItem[]>();
     for (const entry of langEntries) {
       for (const f of entry.forms || []) {
+        if (f.startsWith('__fold__')) continue;
         const key = normalizeLookupKey(f, pack.languageId);
         if (!key) continue;
         const list = entriesByForm.get(key) || [];
@@ -1875,7 +1879,8 @@ async function importFrequencyBundle(
       if (matches.length === 0) continue;
 
       const band = deriveBandFromRank(item.rank);
-      const levelGuess = mapFrequencyRankToLevel(pack.languageId, item.rank);
+      const levelGuess =
+        pack.languageId === 'ja' ? mapFrequencyRankToLevel(pack.languageId, item.rank) : undefined;
 
       for (const entry of matches) {
         entry.importIds = Array.from(new Set([...(entry.importIds || []), importId]));
@@ -2124,14 +2129,36 @@ export async function installSingleBundledPack(
   throwIfAborted(signal);
   options?.onSubProgress?.(60, `Indexing ${pack.title}...`);
 
+  let effectiveCategory = pack.category;
+  if (effectiveCategory === 'examples' && (detected.format === 'json' || detected.format === 'jsonl')) {
+    try {
+      const sampleParsed =
+        detected.format === 'json'
+          ? JSON.parse(detected.text)
+          : detected.text
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .slice(0, 5)
+              .map((l) => JSON.parse(l));
+      if (isJmdictSimplifiedPayload(sampleParsed)) {
+        effectiveCategory = /common/i.test(fileName) ? 'common-dict' : 'core-dict';
+      }
+    } catch {
+      // Fall through to standard parser error handling if invalid JSON
+    }
+  }
+
   let count = 0;
-  if (pack.category === 'core-dict' || pack.category === 'common-dict') {
-    count = await importDictBundle(pack, detected, fileName, filePath, httpStatus, signal);
-  } else if (pack.category === 'kanji-levels') {
+  if (effectiveCategory === 'core-dict' || effectiveCategory === 'common-dict') {
+    const effectivePack: BundledPackDefinition =
+      effectiveCategory === pack.category ? pack : { ...pack, category: effectiveCategory };
+    count = await importDictBundle(effectivePack, detected, fileName, filePath, httpStatus, signal);
+  } else if (effectiveCategory === 'kanji-levels') {
     count = await importKanjiLevelsBundle(pack, detected, fileName, filePath, httpStatus, signal);
-  } else if (pack.category === 'examples') {
+  } else if (effectiveCategory === 'examples') {
     count = await importExamplesBundle(pack, detected, fileName, filePath, httpStatus, signal);
-  } else if (pack.category === 'frequency') {
+  } else if (effectiveCategory === 'frequency') {
     count = await importFrequencyBundle(pack, detected, fileName, filePath, httpStatus, signal);
   }
 

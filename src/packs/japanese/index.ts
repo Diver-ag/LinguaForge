@@ -25,44 +25,7 @@ const JLPT_LEVEL_SYSTEM: DifficultyLevelSystem = {
   defaultLevel: 'N5',
 };
 
-const ASSETS_MANIFEST: PackAssetManifestItem[] = [
-  {
-    id: 'jmdict-core',
-    name: 'JMdict Comprehensive Vocabulary',
-    description: '180,000+ Japanese-English entries with part of speech tags, dialect markings, and JLPT levels.',
-    version: '1.0.4',
-    sizeBytes: 15728640,
-    sizeFormatted: '15.0 MB',
-    url: 'https://data.linguaforge.app/packs/ja/jmdict.json.gz',
-  },
-  {
-    id: 'kanjidic2-db',
-    name: 'KANJIDIC2 & KRADFILE Kanji Database',
-    description: '13,108 kanji characters with on/kun readings, English meanings, radicals, stroke orders, and frequency ranks.',
-    version: '2.1.0',
-    sizeBytes: 8388608,
-    sizeFormatted: '8.0 MB',
-    url: 'https://data.linguaforge.app/packs/ja/kanjidic2.json.gz',
-  },
-  {
-    id: 'tatoeba-sentences',
-    name: 'Tatoeba Sentences & Context Pairs',
-    description: '210,000+ real-world example sentences with verified English translations and furigana.',
-    version: '1.2.0',
-    sizeBytes: 12582912,
-    sizeFormatted: '12.0 MB',
-    url: 'https://data.linguaforge.app/packs/ja/tatoeba_ja_en.json.gz',
-  },
-  {
-    id: 'kuromoji-dict',
-    name: 'Kuromoji Morphological Dictionary (IPADIC)',
-    description: 'WASM-accelerated morphological analyzer dictionary for nuanced word boundaries and pitch-accent support.',
-    version: '0.1.2',
-    sizeBytes: 18874368,
-    sizeFormatted: '18.0 MB',
-    url: 'https://data.linguaforge.app/packs/ja/kuromoji_dict.bin',
-  },
-];
+const ASSETS_MANIFEST: PackAssetManifestItem[] = [];
 
 import { lookupJmdict, lookupSampleDictionary } from './jmdictLookup';
 

@@ -4,21 +4,14 @@ import {
   type FrequencyEntryItem,
   type ImportRecord,
   type InstalledLanguagePackRecord,
-  type JmdictEntryItem,
 } from '../db/db';
 import { ensureDefaultDeck } from '../db/cards';
 import { getAllLanguagePacks, getLanguagePack } from '../packs/registry';
 import { STARTER_LEXICONS, type StarterLexiconEntry } from '../packs/starterData';
 import { JAPANESE_DICTIONARY_SAMPLE } from '../packs/japanese/dictionaryData';
-import { deriveBandFromRank, deriveFrequencyInfo } from '../packs/japanese/jmdictFrequency';
-import { buildMandarinPinyinSegments, invalidateMandarinLexiconCache } from '../packs/multilingualPack';
-import { mapFrequencyRankToLevel } from './languagePack';
+import { invalidateMandarinLexiconCache } from '../packs/multilingualPack';
 import { logEvent } from './eventLogger';
-import {
-  collectNormalizedForms,
-  normalizeExactSpelling,
-  normalizeLookupKey,
-} from './textNormalize';
+import { normalizeExactSpelling, normalizeLookupKey } from './textNormalize';
 import {
   extractDictRowsFromTable,
   extractFrequencyRowsFromTable,
@@ -30,6 +23,21 @@ import {
   detectAndDecodePackContent,
   isGzipBytes,
 } from './packFormatDetector';
+import {
+  FAST_IMPORT_BATCH_SIZE,
+  MAIN_THREAD_IMPORT_BATCH_SIZE,
+  executeFastNonJapaneseImport,
+  extractRawPackDataFromParsedJson,
+  normalizeEntriesToJmdictItems,
+  normalizeRawPackItem,
+  storePackFormsBatchedTx,
+  type ExtractedPackData,
+  type FastPackImportRequest,
+  type FastPackImportResult,
+  type ImportProgressMeta,
+  type RawPackEntryInput,
+} from './packImportEngine';
+import type { WorkerImportOutMessage } from './packImport.worker';
 
 export const DEFAULT_PACK_MANIFEST_URL =
   'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/manifest.json';
@@ -127,17 +135,25 @@ export async function ensureInitialInstalledPacks(): Promise<void> {
     if (seededFlag?.value === true) return;
 
     const now = Date.now();
-    const jaCount = await db.jmdictEntries.where('languageCode').equals('ja').count().catch(() => 0);
-    await db.installedPacks.put({
-      languageId: 'ja',
-      version: '1.0.4',
-      installedAt: now,
-      updatedAt: now,
-      source: jaCount > 0 ? 'cloud' : 'bundled',
-      entryCount: jaCount,
-      sizeBytes: jaCount > 0 ? 15728640 : 0,
-      subpacks: jaCount > 0 ? ['jmdict-core'] : ['bundled-starter'],
-    });
+    const jaImports = await db.imports.where('languageCode').equals('ja').toArray().catch(() => []);
+    const jaCount = await db.jmdictEntries
+      .where('languageCode')
+      .equals('ja')
+      .filter((r) => !r.kinds?.includes('sentences'))
+      .count()
+      .catch(() => 0);
+    if (jaCount > 0 || jaImports.some((imp) => imp.kind === 'dictionary' && imp.entryCount > 0)) {
+      await db.installedPacks.put({
+        languageId: 'ja',
+        version: '1.0.4',
+        installedAt: now,
+        updatedAt: now,
+        source: 'cloud',
+        entryCount: jaCount,
+        sizeBytes: jaImports.reduce((sum, i) => sum + (i.fileSize || 0), 0),
+        subpacks: jaImports.map((i) => i.importId),
+      });
+    }
     await db.settings.put({ key: INSTALLED_PACKS_SEEDED_KEY, value: true });
   } catch {
     // Ignore DB errors in non-browser test runners
@@ -216,378 +232,15 @@ export async function fetchCloudPackManifest(
   }
 }
 
-export interface RawPackEntryInput {
-  id?: string;
-  word: string;
-  traditionalForm?: string;
-  readings?: string[];
-  meanings: string[];
-  partsOfSpeech?: string[];
-  level?: string;
-  frequencyRank?: number;
-  aliases?: string[];
-  priorityTags?: string[];
-}
-
-function extractJmdictSimplifiedItem(obj: Record<string, any>): RawPackEntryInput | null {
-  const kanjiArr = Array.isArray(obj.kanji) ? obj.kanji : [];
-  const kanaArr = Array.isArray(obj.kana) ? obj.kana : [];
-  const senseArr = Array.isArray(obj.sense) ? obj.sense : [];
-
-  const kanjiItems = kanjiArr
-    .map((k: any) => ({
-      text: String(k?.text ?? '').trim(),
-      common: Boolean(k?.common),
-      tags: Array.isArray(k?.tags) ? k.tags.map((t: any) => String(t).trim()).filter(Boolean) : [],
-    }))
-    .filter((k: { text: string }) => Boolean(k.text));
-
-  const kanaItems = kanaArr
-    .map((k: any) => ({
-      text: String(k?.text ?? '').trim(),
-      common: Boolean(k?.common),
-      tags: Array.isArray(k?.tags) ? k.tags.map((t: any) => String(t).trim()).filter(Boolean) : [],
-    }))
-    .filter((k: { text: string }) => Boolean(k.text));
-
-  const commonKanji = kanjiItems.find((k: { common: boolean }) => k.common);
-  const commonKana = kanaItems.find((k: { common: boolean }) => k.common);
-  const word = commonKanji?.text || kanjiItems[0]?.text || commonKana?.text || kanaItems[0]?.text || '';
-  if (!word) return null;
-
-  const readings = Array.from(new Set(kanaItems.map((k: { text: string }) => k.text)));
-  const aliases = Array.from(
-    new Set([
-      ...kanjiItems.map((k: { text: string }) => k.text),
-      ...kanaItems.map((k: { text: string }) => k.text),
-    ])
-  ).filter((a) => a !== word);
-
-  const meaningsSet = new Set<string>();
-  const posSet = new Set<string>();
-
-  for (const s of senseArr) {
-    if (!s || typeof s !== 'object') continue;
-    const rawPos = Array.isArray(s.partOfSpeech)
-      ? s.partOfSpeech
-      : typeof s.partOfSpeech === 'string'
-      ? [s.partOfSpeech]
-      : [];
-    for (const p of rawPos) {
-      const cleanP = String(p).trim();
-      if (cleanP) posSet.add(cleanP);
-    }
-
-    if (Array.isArray(s.gloss)) {
-      for (const g of s.gloss) {
-        if (typeof g === 'string') {
-          const txt = g.trim();
-          if (txt) meaningsSet.add(txt);
-        } else if (g && typeof g === 'object') {
-          const lang = g.lang || g['xml:lang'];
-          if (lang && lang !== 'eng' && lang !== 'en') {
-            continue;
-          }
-          const txt = String(g.text ?? g.$ ?? '').trim();
-          if (txt) meaningsSet.add(txt);
-        }
-      }
-    }
-  }
-
-  const meanings = Array.from(meaningsSet);
-  if (meanings.length === 0) {
-    return null;
-  }
-
-  const tagsSet = new Set<string>();
-  let anyCommon = false;
-  for (const k of kanjiItems) {
-    if (k.common) anyCommon = true;
-    for (const t of k.tags) tagsSet.add(t);
-  }
-  for (const k of kanaItems) {
-    if (k.common) anyCommon = true;
-    for (const t of k.tags) tagsSet.add(t);
-  }
-  if (anyCommon && tagsSet.size === 0) {
-    tagsSet.add('spec1');
-  }
-
-  return {
-    id: obj.id !== undefined ? String(obj.id) : undefined,
-    word,
-    readings,
-    meanings,
-    partsOfSpeech: posSet.size > 0 ? Array.from(posSet) : undefined,
-    aliases: aliases.length > 0 ? aliases : undefined,
-    priorityTags: tagsSet.size > 0 ? Array.from(tagsSet) : undefined,
-  };
-}
-
-export function normalizeRawPackItem(
-  item: unknown,
-  kind: 'dictionary' | 'frequency' = 'dictionary'
-): RawPackEntryInput | null {
-  if (!item || typeof item !== 'object') return null;
-  const obj = item as Record<string, any>;
-
-  // Handle jmdict-simplified word objects ({ kanji: [{text}], kana: [{text}], sense: [{gloss: [{lang:'eng', text}]}] })
-  if (Array.isArray(obj.kanji) || Array.isArray(obj.kana) || Array.isArray(obj.sense)) {
-    return extractJmdictSimplifiedItem(obj);
-  }
-
-  const word = String(obj.w ?? obj.word ?? obj.term ?? obj.headword ?? '').trim();
-  if (!word) return null;
-
-  const tradRaw = typeof obj.t === 'string' ? obj.t.trim() : '';
-  const traditionalForm = tradRaw && tradRaw !== word ? tradRaw : undefined;
-
-  const readingsRaw = obj.r ?? obj.readings ?? obj.reading ?? obj.pinyin ?? '';
-  const readings = Array.isArray(readingsRaw)
-    ? readingsRaw.map((v) => String(v).trim()).filter(Boolean)
-    : String(readingsRaw || '')
-        .split(/[;|]/)
-        .map((v) => v.trim())
-        .filter(Boolean);
-
-  const meaningsRaw = obj.m ?? obj.meanings ?? obj.meaning ?? obj.glosses ?? obj.definition ?? '';
-  const meanings = Array.isArray(meaningsRaw)
-    ? meaningsRaw.map((v) => String(v).trim()).filter(Boolean)
-    : String(meaningsRaw || '')
-        .split(/[;|]/)
-        .map((v) => v.trim())
-        .filter(Boolean);
-
-  const posRaw = obj.p ?? obj.partsOfSpeech ?? obj.pos;
-  const partsOfSpeech = Array.isArray(posRaw)
-    ? posRaw.map((v) => String(v).trim()).filter(Boolean)
-    : typeof posRaw === 'string' && posRaw.trim()
-    ? posRaw
-        .split(/[,;|]/)
-        .map((v) => v.trim())
-        .filter(Boolean)
-    : undefined;
-
-  const rankNum = Number(obj.f ?? obj.frequencyRank ?? obj.rank ?? obj.freq);
-  const frequencyRank = Number.isFinite(rankNum) && rankNum > 0 ? Math.round(rankNum) : undefined;
-
-  const levelRaw = obj.level ?? obj.cefr ?? obj.hsk ?? obj.topik ?? obj.jlpt;
-  const level = typeof levelRaw === 'string' && levelRaw.trim() ? levelRaw.trim() : undefined;
-
-  const aliases: string[] = Array.isArray(obj.aliases)
-    ? obj.aliases.map((v) => String(v).trim()).filter(Boolean)
-    : [];
-  if (traditionalForm && !aliases.includes(traditionalForm)) {
-    aliases.push(traditionalForm);
-  }
-
-  return {
-    id: typeof obj.id === 'string' ? obj.id : undefined,
-    word,
-    traditionalForm,
-    readings,
-    meanings:
-      meanings.length > 0
-        ? meanings
-        : kind === 'frequency'
-        ? [`Frequency entry (${word})`]
-        : [word],
-    partsOfSpeech,
-    level,
-    frequencyRank,
-    aliases: aliases.length > 0 ? aliases : undefined,
-  };
-}
-
-export function normalizeEntriesToJmdictItems(
-  languageId: string,
-  importId: string,
-  entries: RawPackEntryInput[],
-  kind: 'dictionary' | 'frequency' = 'dictionary'
-): JmdictEntryItem[] {
-  const out: JmdictEntryItem[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const raw = entries[i];
-    const word = normalizeExactSpelling(String(raw.word || ''));
-    if (!word) continue;
-
-    const readings = Array.isArray(raw.readings)
-      ? raw.readings.map((r) => normalizeExactSpelling(String(r))).filter(Boolean)
-      : [];
-    if (languageId === 'zh' && readings.length === 0) {
-      const py = buildMandarinPinyinSegments(word).reading;
-      if (py) readings.push(py);
-    }
-
-    const meanings = Array.isArray(raw.meanings)
-      ? raw.meanings.map((m) => String(m).trim()).filter(Boolean)
-      : [];
-    const pos = Array.isArray(raw.partsOfSpeech) && raw.partsOfSpeech.length > 0
-      ? raw.partsOfSpeech
-      : [];
-
-    const formTerms = [word, ...readings];
-    if (raw.traditionalForm) {
-      formTerms.push(normalizeExactSpelling(raw.traditionalForm));
-    }
-    for (const a of raw.aliases || []) {
-      const clean = normalizeExactSpelling(String(a));
-      if (clean) formTerms.push(clean);
-    }
-    const forms = collectNormalizedForms(formTerms, languageId);
-
-    const freqRank =
-      typeof raw.frequencyRank === 'number' && Number.isFinite(raw.frequencyRank)
-        ? raw.frequencyRank
-        : undefined;
-    const priorityTags = Array.isArray(raw.priorityTags) ? raw.priorityTags : [];
-    const freqInfo = deriveFrequencyInfo(priorityTags, freqRank);
-    const resolvedRank = freqRank ?? freqInfo.frequencyRank;
-    const frequencyBand =
-      resolvedRank !== undefined
-        ? deriveBandFromRank(resolvedRank)
-        : priorityTags.length > 0
-        ? freqInfo.frequencyBand
-        : undefined;
-    const priorityScore = resolvedRank
-      ? Math.max(freqInfo.priorityScore, Math.max(10, 10000 - Math.min(9990, resolvedRank)))
-      : Math.max(100, freqInfo.priorityScore);
-    const resolvedLevel = raw.level || mapFrequencyRankToLevel(languageId, resolvedRank);
-    const isCommon =
-      resolvedRank !== undefined
-        ? resolvedRank <= 2500
-        : priorityTags.length > 0 || true;
-    const kanjiList = raw.traditionalForm
-      ? [
-          { text: word, common: isCommon },
-          { text: normalizeExactSpelling(raw.traditionalForm), common: isCommon },
-        ]
-      : [{ text: word, common: isCommon }];
-
-    out.push({
-      id: raw.id ? `${languageId}-${raw.id}` : `${importId}-${i}-${word}`,
-      languageCode: languageId,
-      forms,
-      kanji: kanjiList,
-      kana: readings.map((r) => ({ text: r })),
-      senses: [
-        {
-          partsOfSpeech: pos,
-          glosses: meanings.length > 0 ? meanings : [`Vocabulary entry (${word})`],
-        },
-      ],
-      primaryWord: word,
-      primaryReading: readings[0] || '',
-      priorityScore,
-      priorityTags,
-      frequencyBand,
-      frequencyRank: resolvedRank,
-      jlptLevel: resolvedLevel,
-      importIds: [importId],
-      kinds: [kind],
-    });
-  }
-  return out;
-}
-
-export { isGzipBytes, decompressGzipBytesToText };
-
-export interface ExtractedPackData {
-  entries: RawPackEntryInput[];
-  forms: Record<string, string[]>;
-}
-
-function normalizeFormsMap(rawForms: unknown, languageId?: string): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
-  if (!rawForms || typeof rawForms !== 'object' || Array.isArray(rawForms)) {
-    return out;
-  }
-
-  for (const [rawKey, rawVal] of Object.entries(rawForms as Record<string, unknown>)) {
-    const formKey = normalizeLookupKey(rawKey, languageId);
-    if (!formKey) continue;
-
-    const lemmaList = Array.isArray(rawVal)
-      ? rawVal.map((v) => normalizeExactSpelling(String(v))).filter(Boolean)
-      : typeof rawVal === 'string'
-      ? rawVal
-          .split(/[;|]/)
-          .map((v) => normalizeExactSpelling(v))
-          .filter(Boolean)
-      : [];
-
-    if (lemmaList.length === 0) continue;
-    if (!out[formKey]) {
-      out[formKey] = [];
-    }
-    for (const l of lemmaList) {
-      if (!out[formKey].includes(l)) {
-        out[formKey].push(l);
-      }
-    }
-  }
-
-  return out;
-}
-
-export function extractRawPackDataFromParsedJson(
-  parsed: unknown,
-  maxRows?: number,
-  languageId?: string
-): ExtractedPackData {
-  let rawArray: unknown[] | null = null;
-  let forms: Record<string, string[]> = {};
-
-  if (Array.isArray(parsed)) {
-    rawArray = parsed;
-  } else if (parsed && typeof parsed === 'object') {
-    const obj = parsed as Record<string, any>;
-    if (Array.isArray(obj.entries)) {
-      rawArray = obj.entries;
-    } else if (Array.isArray(obj.words)) {
-      rawArray = obj.words;
-    } else if (Array.isArray(obj.items)) {
-      rawArray = obj.items;
-    } else if (Array.isArray(obj.kanji) || Array.isArray(obj.kana) || Array.isArray(obj.sense)) {
-      rawArray = [obj];
-    } else if (obj.forms && typeof obj.forms === 'object' && !Array.isArray(obj.forms)) {
-      rawArray = [];
-    } else {
-      // Plain dictionary map { word: definition | { meanings, readings } }
-      const mapped: unknown[] = [];
-      for (const [k, v] of Object.entries(obj)) {
-        if (k === 'version' || k === 'manifestVersion' || k === 'languages') continue;
-        if (typeof v === 'string') {
-          mapped.push({ word: k, meanings: [v] });
-        } else if (v && typeof v === 'object' && !Array.isArray(v)) {
-          mapped.push({ word: k, ...v });
-        }
-        if (maxRows !== undefined && mapped.length >= maxRows) break;
-      }
-      if (mapped.length > 0) {
-        rawArray = mapped;
-      }
-    }
-    if (obj.forms && typeof obj.forms === 'object') {
-      forms = normalizeFormsMap(obj.forms, languageId);
-    }
-  }
-
-  if (!rawArray) {
-    throw new Error('Unexpected pack bundle format.');
-  }
-
-  const out: RawPackEntryInput[] = [];
-  for (const item of rawArray) {
-    const normalized = normalizeRawPackItem(item);
-    if (normalized) {
-      out.push(normalized);
-      if (maxRows !== undefined && out.length >= maxRows) break;
-    }
-  }
-  return { entries: out, forms };
-}
+export type { RawPackEntryInput, ExtractedPackData };
+export {
+  FAST_IMPORT_BATCH_SIZE,
+  isGzipBytes,
+  decompressGzipBytesToText,
+  normalizeRawPackItem,
+  normalizeEntriesToJmdictItems,
+  extractRawPackDataFromParsedJson,
+};
 
 export function extractRawPackEntriesFromParsedJson(parsed: unknown): RawPackEntryInput[] {
   return extractRawPackDataFromParsedJson(parsed).entries;
@@ -596,22 +249,10 @@ export function extractRawPackEntriesFromParsedJson(parsed: unknown): RawPackEnt
 export async function storePackFormsInBatches(
   languageId: string,
   formsMap: Record<string, string[]>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  importId?: string
 ): Promise<void> {
-  const entries = Object.entries(formsMap);
-  if (entries.length === 0) return;
-
-  const rows = entries.map(([form, lemmas]) => ({
-    languageCode: languageId,
-    form,
-    lemmas,
-  }));
-
-  const BATCH_SIZE = 3000;
-  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
-    throwIfAborted(signal);
-    await db.packForms.bulkPut(rows.slice(i, i + BATCH_SIZE));
-  }
+  await storePackFormsBatchedTx(db, languageId, formsMap, { importId, signal });
 }
 
 async function streamAndParseCloudBundle(
@@ -868,12 +509,13 @@ export async function installLanguagePack(
     description: `${pack.name} ${resolvedSource === 'cloud' ? 'Cloud' : 'Starter'} Vocabulary Pack`,
   };
 
-  // Batch IndexedDB writes in chunks so large cloud packs don't freeze the UI thread
-  const BATCH_SIZE = 2000;
-  for (let i = 0; i < normalizedRows.length; i += BATCH_SIZE) {
+  // Batch IndexedDB writes in 5,000-row transactions
+  for (let i = 0; i < normalizedRows.length; i += FAST_IMPORT_BATCH_SIZE) {
     throwIfAborted(signal);
-    const slice = normalizedRows.slice(i, i + BATCH_SIZE);
-    await db.jmdictEntries.bulkPut(slice);
+    const slice = normalizedRows.slice(i, i + FAST_IMPORT_BATCH_SIZE);
+    await db.transaction('rw', [db.jmdictEntries], async () => {
+      await db.jmdictEntries.bulkPut(slice);
+    });
     const ratio = (i + slice.length) / Math.max(1, normalizedRows.length);
     onProgress?.({
       percent: Math.min(94, 80 + Math.round(ratio * 14)),
@@ -884,26 +526,15 @@ export async function installLanguagePack(
   if (Object.keys(rawForms).length > 0) {
     onProgress?.({ percent: 96, stage: 'Indexing inflection forms...' });
     await db.packForms.where('languageCode').equals(languageId).delete();
-    await storePackFormsInBatches(languageId, rawForms, signal);
+    await storePackFormsBatchedTx(db, languageId, rawForms, { importId, signal });
   }
 
   // Record metadata without touching flashcards, decks, lookups, or documents
   await db.transaction(
     'rw',
-    [db.imports, db.downloadedAssets, db.installedPacks],
+    [db.imports, db.installedPacks],
     async () => {
       await db.imports.put(importRecord);
-
-      for (const asset of pack.assetsManifest) {
-        await db.downloadedAssets.put({
-          packId: languageId,
-          assetId: asset.id,
-          name: asset.name,
-          version: resolvedVersion,
-          sizeBytes: asset.sizeBytes,
-          installedAt: now,
-        });
-      }
     }
   );
 
@@ -913,7 +544,11 @@ export async function installLanguagePack(
     invalidateMandarinLexiconCache();
   }
 
-  const totalDbCount = await db.jmdictEntries.where('languageCode').equals(languageId).count();
+  const totalDbCount = await db.jmdictEntries
+    .where('languageCode')
+    .equals(languageId)
+    .filter((r) => !r.kinds?.includes('sentences'))
+    .count();
   const installedRecord: InstalledLanguagePackRecord = {
     languageId,
     version: resolvedVersion,
@@ -922,7 +557,7 @@ export async function installLanguagePack(
     source: resolvedSource,
     entryCount: totalDbCount || normalizedRows.length,
     sizeBytes: resolvedSizeBytes || normalizedRows.length * 240,
-    subpacks: pack.assetsManifest.map((a) => a.id),
+    subpacks: [importId],
     manifestUrl: usedManifestUrl,
   };
 
@@ -1009,12 +644,85 @@ export async function clearLanguagePackCache(languageId: string): Promise<void> 
   await logEvent('language_pack_cache_cleared', { languageId });
 }
 
+export const WORKER_STARTUP_TIMEOUT_MS = 10_000;
+export const IMPORT_NO_PROGRESS_TIMEOUT_MS = 60_000;
+export const WORKER_UNAVAILABLE_NOTE = 'Worker unavailable, using the main thread';
+
+export type { ImportProgressMeta };
+
+export interface ImportWorkerStatus {
+  unavailable: boolean;
+  reason?: string;
+  lastExecutionThread?: 'worker' | 'main-thread';
+  updatedAt?: number;
+}
+
+let currentImportWorkerStatus: ImportWorkerStatus = {
+  unavailable: false,
+};
+const importWorkerStatusListeners = new Set<(status: ImportWorkerStatus) => void>();
+
+function updateImportWorkerStatus(patch: Partial<ImportWorkerStatus>): void {
+  currentImportWorkerStatus = {
+    ...currentImportWorkerStatus,
+    ...patch,
+    updatedAt: Date.now(),
+  };
+  for (const listener of importWorkerStatusListeners) {
+    try {
+      listener(currentImportWorkerStatus);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function getImportWorkerStatus(): ImportWorkerStatus {
+  return currentImportWorkerStatus;
+}
+
+export function subscribeImportWorkerStatus(
+  listener: (status: ImportWorkerStatus) => void
+): () => void {
+  importWorkerStatusListeners.add(listener);
+  try {
+    listener(currentImportWorkerStatus);
+  } catch {
+    // Ignore listener errors
+  }
+  return () => {
+    importWorkerStatusListeners.delete(listener);
+  };
+}
+
+export function resetImportWorkerStatusForTest(): void {
+  currentImportWorkerStatus = { unavailable: false };
+  for (const listener of importWorkerStatusListeners) {
+    try {
+      listener(currentImportWorkerStatus);
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+export class ImportPhaseTimeoutError extends Error {
+  readonly phase: 'importing' | 'saving';
+  constructor(phase: 'importing' | 'saving', message?: string) {
+    super(message || `Import timed out with no progress while ${phase}`);
+    this.name = 'ImportPhaseTimeoutError';
+    this.phase = phase;
+  }
+}
+
 export interface CustomLanguageImportResult {
   importedCount: number;
   hasDictionary?: boolean;
   matchedCount?: number;
   importId: string;
   fileSize: number;
+  durationMs?: number;
+  executionThread?: 'worker' | 'main-thread';
 }
 
 export interface CustomLanguageImportOptions {
@@ -1029,22 +737,331 @@ export interface CustomLanguageImportOptions {
   version?: string;
   signal?: AbortSignal;
   skipInstalledPackUpdate?: boolean;
-  onProgress?: (percent: number, stage: string) => void;
+  workerStartupTimeoutMs?: number;
+  importNoProgressTimeoutMs?: number;
+  forceMainThread?: boolean;
+  onProgress?: (percent: number, stage: string, meta?: ImportProgressMeta) => void;
+}
+
+async function runMainThreadBatchedImport(
+  request: FastPackImportRequest,
+  signal?: AbortSignal,
+  onProgress?: (percent: number, stage: string, meta?: ImportProgressMeta) => void,
+  noProgressTimeoutMs: number = IMPORT_NO_PROGRESS_TIMEOUT_MS
+): Promise<FastPackImportResult> {
+  throwIfAborted(signal);
+  const internalAbort = new AbortController();
+  let lastPhase: 'importing' | 'saving' = 'importing';
+  let timedOut = false;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let rejectTimeout: ((err: Error) => void) | null = null;
+
+  const onExternalAbort = () => internalAbort.abort();
+  if (signal) {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const resetTimer = () => {
+    if (timerId !== null) clearTimeout(timerId);
+    timerId = setTimeout(() => {
+      timedOut = true;
+      internalAbort.abort();
+      rejectTimeout?.(new ImportPhaseTimeoutError(lastPhase));
+    }, noProgressTimeoutMs);
+  };
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
+  });
+
+  resetTimer();
+
+  try {
+    const res = await Promise.race([
+      executeFastNonJapaneseImport(db, request, {
+        signal: internalAbort.signal,
+        batchSize: MAIN_THREAD_IMPORT_BATCH_SIZE,
+        yieldBetweenBatches: true,
+        executionThread: 'main-thread',
+        onProgress: (percent, stage, meta) => {
+          if (meta?.phase) lastPhase = meta.phase;
+          resetTimer();
+          onProgress?.(percent, stage, meta);
+        },
+      }),
+      timeoutPromise,
+    ]);
+    updateImportWorkerStatus({ lastExecutionThread: res.executionThread || 'main-thread' });
+    return {
+      ...res,
+      executionThread: res.executionThread || 'main-thread',
+    };
+  } catch (err) {
+    if (timedOut) {
+      throw new ImportPhaseTimeoutError(lastPhase);
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+    if (signal) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+async function runImportInWorkerOrFallback(
+  request: FastPackImportRequest,
+  signal?: AbortSignal,
+  onProgress?: (percent: number, stage: string, meta?: ImportProgressMeta) => void,
+  options?: {
+    workerStartupTimeoutMs?: number;
+    importNoProgressTimeoutMs?: number;
+    forceMainThread?: boolean;
+  }
+): Promise<FastPackImportResult> {
+  const startupTimeoutMs = Math.max(
+    1,
+    options?.workerStartupTimeoutMs ?? WORKER_STARTUP_TIMEOUT_MS
+  );
+  const noProgressTimeoutMs = Math.max(
+    1,
+    options?.importNoProgressTimeoutMs ?? IMPORT_NO_PROGRESS_TIMEOUT_MS
+  );
+
+  if (options?.forceMainThread) {
+    return runMainThreadBatchedImport(request, signal, onProgress, noProgressTimeoutMs);
+  }
+
+  if (typeof Worker === 'undefined') {
+    updateImportWorkerStatus({
+      unavailable: true,
+      reason: WORKER_UNAVAILABLE_NOTE,
+    });
+    return runMainThreadBatchedImport(request, signal, onProgress, noProgressTimeoutMs);
+  }
+
+  if (currentImportWorkerStatus.unavailable) {
+    return runMainThreadBatchedImport(request, signal, onProgress, noProgressTimeoutMs);
+  }
+
+  let worker: Worker;
+  try {
+    worker = new Worker(new URL('./packImport.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+  } catch {
+    updateImportWorkerStatus({
+      unavailable: true,
+      reason: WORKER_UNAVAILABLE_NOTE,
+    });
+    return runMainThreadBatchedImport(request, signal, onProgress, noProgressTimeoutMs);
+  }
+
+  return new Promise<FastPackImportResult>((resolve, reject) => {
+    let settled = false;
+    let hasFirstMessage = false;
+    let lastPhase: 'importing' | 'saving' = 'importing';
+    let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    let noProgressTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimers = () => {
+      if (startupTimer !== null) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+      if (noProgressTimer !== null) {
+        clearTimeout(noProgressTimer);
+        noProgressTimer = null;
+      }
+    };
+
+    const cleanup = () => {
+      clearTimers();
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.terminate();
+    };
+
+    const fallbackToMainThread = () => {
+      updateImportWorkerStatus({
+        unavailable: true,
+        reason: WORKER_UNAVAILABLE_NOTE,
+      });
+      runMainThreadBatchedImport(request, signal, onProgress, noProgressTimeoutMs)
+        .then(resolve)
+        .catch(reject);
+    };
+
+    const resetNoProgressTimer = () => {
+      if (noProgressTimer !== null) clearTimeout(noProgressTimer);
+      noProgressTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          worker.postMessage({ type: 'abort' });
+        } catch {
+          // Ignore
+        }
+        cleanup();
+        reject(new ImportPhaseTimeoutError(lastPhase));
+      }, noProgressTimeoutMs);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        worker.postMessage({ type: 'abort' });
+      } catch {
+        // Ignore postMessage error during abort
+      }
+      cleanup();
+      reject(new DOMException('Download cancelled', 'AbortError'));
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    // Worker health watchdog: must emit first message (ready/progress) within 10s
+    startupTimer = setTimeout(() => {
+      if (settled || hasFirstMessage) return;
+      settled = true;
+      cleanup();
+      fallbackToMainThread();
+    }, startupTimeoutMs);
+
+    worker.onmessage = (event: MessageEvent<WorkerImportOutMessage>) => {
+      const msg = event.data;
+      if (!msg || settled) return;
+
+      if (!hasFirstMessage) {
+        hasFirstMessage = true;
+        if (startupTimer !== null) {
+          clearTimeout(startupTimer);
+          startupTimer = null;
+        }
+      }
+      resetNoProgressTimer();
+
+      if (msg.type === 'ready') {
+        return;
+      }
+      if (msg.type === 'progress') {
+        if (msg.meta?.phase) {
+          lastPhase = msg.meta.phase;
+        }
+        onProgress?.(msg.percent, msg.stage, msg.meta);
+      } else if (msg.type === 'done') {
+        settled = true;
+        cleanup();
+        const thread = msg.result.executionThread || 'worker';
+        updateImportWorkerStatus({
+          unavailable: false,
+          reason: undefined,
+          lastExecutionThread: thread,
+        });
+        resolve({
+          ...msg.result,
+          executionThread: thread,
+        });
+      } else if (msg.type === 'error') {
+        settled = true;
+        cleanup();
+        if (msg.isAbort) {
+          reject(new DOMException(msg.message || 'Download cancelled', 'AbortError'));
+        } else {
+          reject(new Error(msg.message || 'Import worker failed'));
+        }
+      }
+    };
+
+    worker.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!hasFirstMessage) {
+        fallbackToMainThread();
+      } else {
+        reject(new Error('Background import worker encountered an error.'));
+      }
+    };
+
+    try {
+      worker.postMessage({ type: 'start', request });
+    } catch {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fallbackToMainThread();
+    }
+  });
 }
 
 /**
- * Import custom or hosted JSON, JSONL, CSV, TSV, GZ, or ZIP dictionary/frequency list
+ * Import custom or hosted JSON, JSONL, CSV, TSV, GZ, or ZIP dictionary, frequency, or forms list
  * strictly for the specified active language pack.
  */
 export async function importCustomLanguageJsonOrCsv(
   languageId: string,
   content: string | Uint8Array | ArrayBuffer,
-  kind: 'dictionary' | 'frequency',
+  kind: 'dictionary' | 'frequency' | 'forms',
   fileName = 'custom-import',
   options?: CustomLanguageImportOptions
 ): Promise<CustomLanguageImportResult> {
   const signal = options?.signal;
   throwIfAborted(signal);
+  const resolvedSourceTag: 'hosted' | 'manual' | 'bundled' = options?.sourceTag || 'manual';
+
+  if (languageId !== 'ja' || kind === 'forms') {
+    const packMeta = getLanguagePack(languageId);
+    const request: FastPackImportRequest = {
+      languageId,
+      content,
+      kind,
+      fileName,
+      options: {
+        importId: options?.importId,
+        sourceTag: resolvedSourceTag,
+        hostedFileId: options?.hostedFileId,
+        manifestVersion: options?.manifestVersion,
+        sha256: options?.sha256,
+        variant: options?.variant,
+        fileUrl: options?.fileUrl,
+        description: options?.description,
+        version: options?.version,
+        skipInstalledPackUpdate: options?.skipInstalledPackUpdate,
+        defaultPackVersion: packMeta.packVersion || '1.0.0',
+      },
+    };
+
+    const result = await runImportInWorkerOrFallback(request, signal, options?.onProgress, {
+      workerStartupTimeoutMs: options?.workerStartupTimeoutMs,
+      importNoProgressTimeoutMs: options?.importNoProgressTimeoutMs,
+      forceMainThread: options?.forceMainThread,
+    });
+    await ensureDefaultDeck(languageId);
+    if (languageId === 'zh') {
+      invalidateMandarinLexiconCache();
+    }
+    await logEvent('custom_pack_imported', {
+      languageId,
+      kind,
+      importedCount: result.importedCount,
+      durationMs: result.durationMs,
+      sourceTag: resolvedSourceTag,
+      executionThread: result.executionThread,
+    });
+    return result;
+  }
+
   options?.onProgress?.(5, `Decoding ${fileName}...`);
 
   const detected = await detectAndDecodePackContent(content, {
@@ -1052,8 +1069,6 @@ export async function importCustomLanguageJsonOrCsv(
     filePath: fileName,
   });
   throwIfAborted(signal);
-
-  const resolvedSourceTag: 'hosted' | 'manual' | 'bundled' = options?.sourceTag || 'manual';
 
   if (kind === 'frequency') {
     const rawFreqRows: Array<{ word: string; rank: number }> = [];
@@ -1249,7 +1264,7 @@ export async function importCustomLanguageJsonOrCsv(
     };
   }
 
-  // kind === 'dictionary'
+  // kind === 'dictionary' (Japanese path)
   const parsedEntries: RawPackEntryInput[] = [];
   let parsedForms: Record<string, string[]> = {};
 
@@ -1370,9 +1385,6 @@ export async function importCustomLanguageJsonOrCsv(
     throwIfAborted(signal);
     await storePackFormsInBatches(languageId, parsedForms, signal);
   }
-  if (languageId === 'zh') {
-    invalidateMandarinLexiconCache();
-  }
 
   const totalCount = await db.jmdictEntries.where('languageCode').equals(languageId).count();
 
@@ -1410,7 +1422,7 @@ export async function importCustomLanguageJsonOrCsv(
 export async function importCustomLanguageFile(
   languageId: string,
   file: File,
-  kind: 'dictionary' | 'frequency'
+  kind: 'dictionary' | 'frequency' | 'forms'
 ): Promise<CustomLanguageImportResult> {
   const buf = await file.arrayBuffer();
   return importCustomLanguageJsonOrCsv(languageId, new Uint8Array(buf), kind, file.name, {
@@ -1427,8 +1439,12 @@ export async function toggleLanguageSubpack(
   action: 'add' | 'remove'
 ): Promise<void> {
   const pack = getLanguagePack(languageId);
-  const asset = pack.assetsManifest.find((a) => a.id === assetId);
-  if (!asset) return;
+  const asset = pack.assetsManifest.find((a) => a.id === assetId) || {
+    id: assetId,
+    name: assetId,
+    version: pack.packVersion || '1.0.0',
+    sizeBytes: 0,
+  };
 
   const now = Date.now();
   if (action === 'add') {

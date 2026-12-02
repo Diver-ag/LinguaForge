@@ -6,6 +6,7 @@ import {
 } from '../db/db';
 import { ensureDefaultDeck } from '../db/cards';
 import { getLanguagePack } from '../packs/registry';
+import { formatPackBytes } from './languagePack';
 import {
   DEFAULT_HOSTED_MANIFEST_URL,
   getDeveloperSettings,
@@ -15,12 +16,17 @@ import {
   isGzipBytes,
 } from './packFormatDetector';
 import {
+  ImportPhaseTimeoutError,
   importCustomLanguageJsonOrCsv,
   isAbortError,
 } from './packManager';
 import { logEvent } from './eventLogger';
 
 export { DEFAULT_HOSTED_MANIFEST_URL };
+
+export const NETWORK_NO_PROGRESS_TIMEOUT_MS = 30_000;
+export const NETWORK_TOTAL_TIMEOUT_MS = 120_000;
+export const PHASE_NO_PROGRESS_TIMEOUT_MS = 60_000;
 
 export const FRIENDLY_SERVER_ERROR =
   "Couldn't reach the download server. Check your connection and retry.";
@@ -29,7 +35,7 @@ export const HOSTED_MANIFEST_CACHE_KEY = 'hostedCatalogManifestCache';
 export const HOSTED_CREDITS_CACHE_KEY = 'hostedCreditsCache';
 const LOCAL_STORAGE_MANIFEST_KEY = 'linguaforge:hostedCatalogManifestCache';
 
-export type HostedFileKind = 'dictionary' | 'frequency' | 'credits';
+export type HostedFileKind = 'dictionary' | 'frequency' | 'forms' | 'credits';
 
 export interface HostedCatalogFile {
   id: string;
@@ -127,10 +133,14 @@ export interface HostedBatchInstallResult {
   resultsByLanguage: Record<string, HostedLanguageInstallResult>;
 }
 
+export const MIN_DICTIONARY_ENTRIES_FOR_INSTALLED = 10_000;
+
 export interface HostedLanguageDeviceStatus {
   languageCode: string;
   isInstalled: boolean;
   hasDictionary: boolean;
+  hasQualifiedDictionary: boolean;
+  dictionaryEntryCount: number;
   hasFullDictionary: boolean;
   fullVariantFile?: HostedCatalogFile;
   fullExtraBytes: number;
@@ -159,12 +169,195 @@ export interface HostedFileCheckResult {
   httpStatus?: number;
   ok: boolean;
   error?: string;
+  phaseSeconds?: Partial<Record<HostedDiagnosticPhase, number>>;
+}
+
+export type HostedDiagnosticPhase = 'downloading' | 'checking' | 'importing' | 'saving';
+
+export interface HostedWatchdogTimeouts {
+  networkNoProgressTimeoutMs?: number;
+  networkTotalTimeoutMs?: number;
+  phaseNoProgressTimeoutMs?: number;
+  workerStartupTimeoutMs?: number;
+  importNoProgressTimeoutMs?: number;
+}
+
+export interface HostedFileDiagnostic {
+  languageCode: string;
+  fileId: string;
+  fileLabel: string;
+  kind: HostedFileKind;
+  lastStatus:
+    | 'idle'
+    | 'downloading'
+    | 'checking'
+    | 'importing'
+    | 'saving'
+    | 'ok'
+    | 'failed'
+    | 'cancelled'
+    | 'skipped';
+  httpStatus?: number;
+  bytesReceived: number;
+  expectedBytes: number;
+  expectedSha256: string;
+  computedSha256?: string;
+  phaseSeconds: Partial<Record<HostedDiagnosticPhase, number>>;
+  executionThread?: 'worker' | 'main-thread';
+  lastError?: string;
+  updatedAt: number;
+}
+
+const hostedFileDiagnosticsMap: Record<string, HostedFileDiagnostic> = {};
+const hostedDiagnosticsListeners = new Set<
+  (map: Record<string, HostedFileDiagnostic>) => void
+>();
+
+function diagnosticKey(languageCode: string, fileId: string): string {
+  return `${languageCode}:${fileId}`;
+}
+
+function notifyHostedDiagnostics(): void {
+  const snapshot = { ...hostedFileDiagnosticsMap };
+  for (const listener of hostedDiagnosticsListeners) {
+    try {
+      listener(snapshot);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+function updateHostedFileDiagnostic(
+  languageCode: string,
+  file: HostedCatalogFile,
+  patch: Partial<HostedFileDiagnostic> & {
+    phaseSecondsPatch?: Partial<Record<HostedDiagnosticPhase, number>>;
+  }
+): void {
+  const key = diagnosticKey(languageCode, file.id);
+  const prev = hostedFileDiagnosticsMap[key];
+  const { phaseSecondsPatch, ...restPatch } = patch;
+  const base: HostedFileDiagnostic = prev
+    ? { ...prev }
+    : {
+        languageCode,
+        fileId: file.id,
+        fileLabel: file.label || `${languageCode.toUpperCase()} ${file.kind}`,
+        kind: file.kind,
+        lastStatus: 'idle',
+        bytesReceived: 0,
+        expectedBytes: file.sizeBytes || 0,
+        expectedSha256: file.sha256 || '',
+        phaseSeconds: {},
+        updatedAt: Date.now(),
+      };
+  hostedFileDiagnosticsMap[key] = {
+    ...base,
+    ...restPatch,
+    phaseSeconds: {
+      ...base.phaseSeconds,
+      ...(patch.phaseSeconds || {}),
+      ...(phaseSecondsPatch || {}),
+    },
+    updatedAt: Date.now(),
+  };
+  notifyHostedDiagnostics();
+}
+
+export function getHostedFileDiagnostics(): Record<string, HostedFileDiagnostic> {
+  return { ...hostedFileDiagnosticsMap };
+}
+
+export function subscribeHostedFileDiagnostics(
+  listener: (map: Record<string, HostedFileDiagnostic>) => void
+): () => void {
+  hostedDiagnosticsListeners.add(listener);
+  try {
+    listener({ ...hostedFileDiagnosticsMap });
+  } catch {
+    // Ignore listener errors
+  }
+  return () => {
+    hostedDiagnosticsListeners.delete(listener);
+  };
+}
+
+export function resetHostedFileDiagnosticsForTest(): void {
+  for (const key of Object.keys(hostedFileDiagnosticsMap)) {
+    delete hostedFileDiagnosticsMap[key];
+  }
+  notifyHostedDiagnostics();
+}
+
+export function describeHostedFileForError(file: HostedCatalogFile): string {
+  if (file.kind === 'dictionary') {
+    if (file.variant === 'common') return 'dictionary (common words)';
+    if (file.variant === 'full') return 'dictionary (complete)';
+  }
+  if (file.label) {
+    return file.label.toLowerCase().includes(file.kind)
+      ? file.label
+      : `${file.kind} (${file.label})`;
+  }
+  return file.variant ? `${file.kind} (${file.variant})` : file.kind;
+}
+
+export function formatStoppedPhaseMessage(
+  langName: string,
+  file: HostedCatalogFile,
+  phase: HostedDiagnosticPhase
+): string {
+  const action = phase === 'saving' ? 'importing' : phase;
+  return `${langName}: ${describeHostedFileForError(file)} stopped while ${action}`;
+}
+
+function roundSeconds(ms: number): number {
+  return Math.round((Math.max(0, ms) / 1000) * 100) / 100;
+}
+
+function formatDownloadStageText(loadedBytes: number, totalBytes: number): string {
+  if (totalBytes >= 100 * 1024) {
+    const loadedMb = (loadedBytes / (1024 * 1024)).toFixed(1);
+    const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+    return `Downloading ${loadedMb} / ${totalMb} MB`;
+  }
+  if (totalBytes > 0) {
+    return `Downloading ${formatPackBytes(loadedBytes)} / ${formatPackBytes(totalBytes)}`;
+  }
+  if (loadedBytes > 0) {
+    return `Downloading ${formatPackBytes(loadedBytes)}`;
+  }
+  return 'Downloading...';
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new DOMException('Download cancelled', 'AbortError');
   }
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Download aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      reject(new DOMException('Download aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 export function resolveHostedFileUrl(fileUrl: string, manifestUrl: string): string {
@@ -215,6 +408,8 @@ export function parseHostedCatalogManifest(raw: unknown): HostedCatalogManifest 
       const kind: HostedFileKind =
         rawKind === 'frequency'
           ? 'frequency'
+          : rawKind === 'forms'
+          ? 'forms'
           : rawKind === 'credits'
           ? 'credits'
           : 'dictionary';
@@ -439,10 +634,35 @@ export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
 
 export class HostedFileError extends Error {
   readonly kind: 'network' | 'verification' | 'import';
-  constructor(message: string, kind: 'network' | 'verification' | 'import') {
+  readonly phase: HostedDiagnosticPhase;
+  readonly isTimeout?: boolean;
+  readonly httpStatus?: number;
+  readonly bytesReceived?: number;
+  readonly computedSha256?: string;
+  readonly phaseSeconds?: Partial<Record<HostedDiagnosticPhase, number>>;
+  constructor(
+    message: string,
+    kind: 'network' | 'verification' | 'import',
+    details?: {
+      phase?: HostedDiagnosticPhase;
+      isTimeout?: boolean;
+      httpStatus?: number;
+      bytesReceived?: number;
+      computedSha256?: string;
+      phaseSeconds?: Partial<Record<HostedDiagnosticPhase, number>>;
+    }
+  ) {
     super(message);
     this.name = 'HostedFileError';
     this.kind = kind;
+    this.phase =
+      details?.phase ||
+      (kind === 'network' ? 'downloading' : kind === 'verification' ? 'checking' : 'importing');
+    this.isTimeout = details?.isTimeout;
+    this.httpStatus = details?.httpStatus;
+    this.bytesReceived = details?.bytesReceived;
+    this.computedSha256 = details?.computedSha256;
+    this.phaseSeconds = details?.phaseSeconds;
   }
 }
 
@@ -450,94 +670,319 @@ async function fetchAndVerifyOnce(
   file: HostedCatalogFile,
   resolvedUrl: string,
   options?: {
+    langName?: string;
     signal?: AbortSignal;
-    onByteProgress?: (loadedBytes: number, totalBytes: number) => void;
+    timeouts?: HostedWatchdogTimeouts;
+    onByteProgress?: (loadedBytes: number, totalBytes: number, httpStatus?: number) => void;
+    onPhaseChange?: (
+      phase: 'downloading' | 'checking',
+      info?: { httpStatus?: number; bytesReceived?: number }
+    ) => void;
   }
-): Promise<{ bytes: Uint8Array; actualSha256: string }> {
-  const signal = options?.signal;
-  throwIfAborted(signal);
+): Promise<{
+  bytes: Uint8Array;
+  actualSha256: string;
+  httpStatus: number;
+  downloadMs: number;
+  checkMs: number;
+}> {
+  const externalSignal = options?.signal;
+  throwIfAborted(externalSignal);
 
-  let res: Response;
-  try {
-    res = await fetch(resolvedUrl, { signal, cache: 'no-store' });
-  } catch (err) {
-    if (isAbortError(err)) throw err;
-    throw new HostedFileError(FRIENDLY_SERVER_ERROR, 'network');
+  const langName = options?.langName || file.id;
+  const noProgressTimeoutMs = Math.max(
+    1,
+    options?.timeouts?.networkNoProgressTimeoutMs ?? NETWORK_NO_PROGRESS_TIMEOUT_MS
+  );
+  const totalTimeoutMs = Math.max(
+    1,
+    options?.timeouts?.networkTotalTimeoutMs ?? NETWORK_TOTAL_TIMEOUT_MS
+  );
+  const checkTimeoutMs = Math.max(
+    1,
+    options?.timeouts?.phaseNoProgressTimeoutMs ?? PHASE_NO_PROGRESS_TIMEOUT_MS
+  );
+
+  const requestController = new AbortController();
+  let externalAborted = false;
+  let timedOutPhase: HostedDiagnosticPhase | null = null;
+  let noProgressTimer: ReturnType<typeof setTimeout> | null = null;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const onExternalAbort = () => {
+    externalAborted = true;
+    requestController.abort();
+  };
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
-  if (!res.ok) {
-    throw new HostedFileError(FRIENDLY_SERVER_ERROR, 'network');
-  }
-
-  const totalHeader = Number(res.headers.get('content-length') || 0) || file.sizeBytes || 0;
-  let bytes: Uint8Array;
-
-  try {
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let loaded = 0;
-
-      while (true) {
-        throwIfAborted(signal);
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          loaded += value.byteLength;
-          options?.onByteProgress?.(loaded, totalHeader || loaded);
-        }
-      }
-
-      bytes = new Uint8Array(loaded);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-    } else {
-      const buf = await res.arrayBuffer();
-      bytes = new Uint8Array(buf);
-      options?.onByteProgress?.(bytes.byteLength, totalHeader || bytes.byteLength);
+  const clearDownloadTimers = () => {
+    if (noProgressTimer !== null) {
+      clearTimeout(noProgressTimer);
+      noProgressTimer = null;
     }
+    if (totalTimer !== null) {
+      clearTimeout(totalTimer);
+      totalTimer = null;
+    }
+  };
+
+  const resetNoProgressTimer = () => {
+    if (noProgressTimer !== null) clearTimeout(noProgressTimer);
+    noProgressTimer = setTimeout(() => {
+      timedOutPhase = 'downloading';
+      requestController.abort();
+    }, noProgressTimeoutMs);
+  };
+
+  totalTimer = setTimeout(() => {
+    timedOutPhase = 'downloading';
+    requestController.abort();
+  }, totalTimeoutMs);
+  resetNoProgressTimer();
+
+  const downloadStartedAt = Date.now();
+  let httpStatus: number | undefined = undefined;
+  let loaded = 0;
+  let bytes: Uint8Array;
+  let readerToCancel: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  try {
+    options?.onPhaseChange?.('downloading');
+    let res: Response;
+    try {
+      res = await raceWithSignal(
+        fetch(resolvedUrl, { signal: requestController.signal, cache: 'no-store' }),
+        requestController.signal
+      );
+    } catch (err) {
+      if (externalAborted || externalSignal?.aborted) {
+        throw new DOMException('Download cancelled', 'AbortError');
+      }
+      if (timedOutPhase === 'downloading') {
+        throw new HostedFileError(
+          formatStoppedPhaseMessage(langName, file, 'downloading'),
+          'network',
+          {
+            phase: 'downloading',
+            isTimeout: true,
+            httpStatus,
+            bytesReceived: loaded,
+            phaseSeconds: { downloading: roundSeconds(Date.now() - downloadStartedAt) },
+          }
+        );
+      }
+      if (isAbortError(err)) throw err;
+      throw new HostedFileError(FRIENDLY_SERVER_ERROR, 'network', {
+        phase: 'downloading',
+        httpStatus,
+        bytesReceived: loaded,
+        phaseSeconds: { downloading: roundSeconds(Date.now() - downloadStartedAt) },
+      });
+    }
+
+    httpStatus = res.status;
+    resetNoProgressTimer();
+
+    if (!res.ok) {
+      throw new HostedFileError(FRIENDLY_SERVER_ERROR, 'network', {
+        phase: 'downloading',
+        httpStatus,
+        bytesReceived: 0,
+        phaseSeconds: { downloading: roundSeconds(Date.now() - downloadStartedAt) },
+      });
+    }
+
+    const totalHeader = Number(res.headers.get('content-length') || 0) || file.sizeBytes || 0;
+
+    try {
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        readerToCancel = reader;
+        const chunks: Uint8Array[] = [];
+
+        while (true) {
+          if (externalAborted || externalSignal?.aborted) {
+            throw new DOMException('Download cancelled', 'AbortError');
+          }
+          if (requestController.signal.aborted) {
+            throw new DOMException('Download timed out', 'AbortError');
+          }
+          const { done, value } = await raceWithSignal(reader.read(), requestController.signal);
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            loaded += value.byteLength;
+            resetNoProgressTimer();
+            options?.onByteProgress?.(loaded, totalHeader || loaded, httpStatus);
+          }
+        }
+
+        bytes = new Uint8Array(loaded);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      } else {
+        const buf = await raceWithSignal(res.arrayBuffer(), requestController.signal);
+        bytes = new Uint8Array(buf);
+        loaded = bytes.byteLength;
+        resetNoProgressTimer();
+        options?.onByteProgress?.(loaded, totalHeader || loaded, httpStatus);
+      }
+    } catch (err) {
+      if (readerToCancel) {
+        readerToCancel.cancel().catch(() => {});
+      }
+      if (externalAborted || externalSignal?.aborted) {
+        throw new DOMException('Download cancelled', 'AbortError');
+      }
+      if (timedOutPhase === 'downloading') {
+        throw new HostedFileError(
+          formatStoppedPhaseMessage(langName, file, 'downloading'),
+          'network',
+          {
+            phase: 'downloading',
+            isTimeout: true,
+            httpStatus,
+            bytesReceived: loaded,
+            phaseSeconds: { downloading: roundSeconds(Date.now() - downloadStartedAt) },
+          }
+        );
+      }
+      if (isAbortError(err)) throw err;
+      throw new HostedFileError(FRIENDLY_SERVER_ERROR, 'network', {
+        phase: 'downloading',
+        httpStatus,
+        bytesReceived: loaded,
+        phaseSeconds: { downloading: roundSeconds(Date.now() - downloadStartedAt) },
+      });
+    }
+  } finally {
+    clearDownloadTimers();
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  const downloadMs = Math.max(1, Date.now() - downloadStartedAt);
+  throwIfAborted(externalSignal);
+
+  // Phase 2: Checking file (size + SHA-256) with 60s watchdog
+  options?.onPhaseChange?.('checking', { httpStatus, bytesReceived: bytes.byteLength });
+  const checkStartedAt = Date.now();
+  let checkTimer: ReturnType<typeof setTimeout> | null = null;
+  let checkTimedOut = false;
+
+  const checkPromise = (async () => {
+    if (file.sizeBytes > 0 && bytes.byteLength !== file.sizeBytes) {
+      throw new HostedFileError(
+        `File size verification failed for ${file.label || file.id} (expected ${file.sizeBytes} bytes, got ${bytes.byteLength} bytes).`,
+        'verification',
+        {
+          phase: 'checking',
+          httpStatus,
+          bytesReceived: bytes.byteLength,
+          phaseSeconds: {
+            downloading: roundSeconds(downloadMs),
+            checking: roundSeconds(Date.now() - checkStartedAt),
+          },
+        }
+      );
+    }
+
+    const actualSha256 = await computeSha256Hex(bytes);
+    if (file.sha256 && actualSha256 !== file.sha256.toLowerCase()) {
+      throw new HostedFileError(
+        `Checksum verification failed for ${file.label || file.id}.`,
+        'verification',
+        {
+          phase: 'checking',
+          httpStatus,
+          bytesReceived: bytes.byteLength,
+          computedSha256: actualSha256,
+          phaseSeconds: {
+            downloading: roundSeconds(downloadMs),
+            checking: roundSeconds(Date.now() - checkStartedAt),
+          },
+        }
+      );
+    }
+    return actualSha256;
+  })();
+
+  const checkAbortPromise = new Promise<never>((_, reject) => {
+    const onCancel = () => reject(new DOMException('Download cancelled', 'AbortError'));
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        reject(new DOMException('Download cancelled', 'AbortError'));
+        return;
+      }
+      externalSignal.addEventListener('abort', onCancel, { once: true });
+    }
+    checkTimer = setTimeout(() => {
+      checkTimedOut = true;
+      reject(
+        new HostedFileError(
+          formatStoppedPhaseMessage(langName, file, 'checking'),
+          'verification',
+          {
+            phase: 'checking',
+            isTimeout: true,
+            httpStatus,
+            bytesReceived: bytes.byteLength,
+            phaseSeconds: {
+              downloading: roundSeconds(downloadMs),
+              checking: roundSeconds(Date.now() - checkStartedAt),
+            },
+          }
+        )
+      );
+    }, checkTimeoutMs);
+  });
+
+  try {
+    const actualSha256 = await Promise.race([checkPromise, checkAbortPromise]);
+    const checkMs = Math.max(1, Date.now() - checkStartedAt);
+    return { bytes, actualSha256, httpStatus: httpStatus ?? 200, downloadMs, checkMs };
   } catch (err) {
-    if (isAbortError(err)) throw err;
-    throw new HostedFileError(FRIENDLY_SERVER_ERROR, 'network');
+    if (checkTimedOut && err instanceof HostedFileError) {
+      throw err;
+    }
+    throw err;
+  } finally {
+    if (checkTimer !== null) clearTimeout(checkTimer);
   }
-
-  throwIfAborted(signal);
-
-  if (file.sizeBytes > 0 && bytes.byteLength !== file.sizeBytes) {
-    throw new HostedFileError(
-      `File size verification failed for ${file.label || file.id} (expected ${file.sizeBytes} bytes, got ${bytes.byteLength} bytes).`,
-      'verification'
-    );
-  }
-
-  const actualSha256 = await computeSha256Hex(bytes);
-  if (file.sha256 && actualSha256 !== file.sha256.toLowerCase()) {
-    throw new HostedFileError(
-      `Checksum verification failed for ${file.label || file.id}.`,
-      'verification'
-    );
-  }
-
-  return { bytes, actualSha256 };
 }
 
 /**
  * Downloads a hosted file and checks exact sizeBytes and sha256 BEFORE returning bytes.
- * Automatically retries ONCE on size or SHA-256 mismatch.
+ * Automatically retries ONCE on size or SHA-256 mismatch (never retries timeouts or aborts).
  */
 export async function downloadAndVerifyHostedFile(
   file: HostedCatalogFile,
   manifestUrl: string,
   options?: {
+    langName?: string;
     signal?: AbortSignal;
-    onByteProgress?: (loadedBytes: number, totalBytes: number) => void;
+    timeouts?: HostedWatchdogTimeouts;
+    onByteProgress?: (loadedBytes: number, totalBytes: number, httpStatus?: number) => void;
+    onPhaseChange?: (
+      phase: 'downloading' | 'checking',
+      info?: { httpStatus?: number; bytesReceived?: number }
+    ) => void;
     onRetrying?: () => void;
   }
-): Promise<{ bytes: Uint8Array; actualSha256: string; resolvedUrl: string }> {
+): Promise<{
+  bytes: Uint8Array;
+  actualSha256: string;
+  resolvedUrl: string;
+  httpStatus: number;
+  downloadMs: number;
+  checkMs: number;
+}> {
   const resolvedUrl = resolveHostedFileUrl(file.url, manifestUrl);
 
   let lastErr: unknown;
@@ -551,7 +996,8 @@ export async function downloadAndVerifyHostedFile(
       if (
         attempt === 1 &&
         err instanceof HostedFileError &&
-        err.kind === 'verification'
+        err.kind === 'verification' &&
+        !err.isTimeout
       ) {
         options?.onRetrying?.();
         continue;
@@ -625,8 +1071,9 @@ export async function syncInstalledPackRecordFromImports(
 
 function fileInstallOrder(kind: HostedFileKind): number {
   if (kind === 'dictionary') return 1;
-  if (kind === 'frequency') return 2;
-  return 3;
+  if (kind === 'forms') return 2;
+  if (kind === 'frequency') return 3;
+  return 4;
 }
 
 function getHostedImportMatch(
@@ -668,7 +1115,12 @@ export async function computeHostedLanguageStatus(
   }
 
   const hasHostedDict = hostedImports.some((i) => i.kind === 'dictionary');
-  const hasAnyDict = imports.some((i) => i.kind === 'dictionary');
+  const dictImports = imports.filter((i) => i.kind === 'dictionary');
+  const hasAnyDict = dictImports.length > 0;
+  const dictionaryEntryCount = dictImports.reduce((sum, i) => sum + (i.entryCount || 0), 0);
+  const hasQualifiedDictionary = dictImports.some(
+    (i) => (i.entryCount || 0) >= MIN_DICTIONARY_ENTRIES_FOR_INSTALLED
+  );
   const isInstalled = hostedImports.length > 0 && hasHostedDict;
 
   const fullVariantFile = lang.files.find(
@@ -727,6 +1179,8 @@ export async function computeHostedLanguageStatus(
     languageCode: lang.code,
     isInstalled,
     hasDictionary: hasAnyDict,
+    hasQualifiedDictionary,
+    dictionaryEntryCount,
     hasFullDictionary,
     fullVariantFile,
     fullExtraBytes,
@@ -752,6 +1206,7 @@ export async function downloadHostedLanguageFiles(
   options?: {
     filesToInstall?: HostedCatalogFile[];
     signal?: AbortSignal;
+    timeouts?: HostedWatchdogTimeouts;
     onProgress?: (progress: HostedFileDownloadProgress) => void;
   }
 ): Promise<HostedLanguageInstallResult> {
@@ -760,7 +1215,9 @@ export async function downloadHostedLanguageFiles(
 
   const selectedFiles = (
     options?.filesToInstall ?? lang.files.filter((f) => f.installByDefault)
-  ).slice().sort((a, b) => fileInstallOrder(a.kind) - fileInstallOrder(b.kind));
+  )
+    .slice()
+    .sort((a, b) => fileInstallOrder(a.kind) - fileInstallOrder(b.kind));
 
   const existingImports = await db.imports
     .where('languageCode')
@@ -774,6 +1231,16 @@ export async function downloadHostedLanguageFiles(
   let totalBytesInstalled = 0;
 
   const totalFiles = Math.max(1, selectedFiles.length);
+  let lastProgressAt = 0;
+  const emitProgress = (progress: HostedFileDownloadProgress, force = false) => {
+    if (!options?.onProgress) return;
+    const now = Date.now();
+    if (!force && progress.filePercent < 100 && now - lastProgressAt < 200) {
+      return;
+    }
+    lastProgressAt = now;
+    options.onProgress(progress);
+  };
 
   for (let idx = 0; idx < selectedFiles.length; idx++) {
     throwIfAborted(signal);
@@ -803,59 +1270,135 @@ export async function downloadHostedLanguageFiles(
         existingMatch.sha256?.toLowerCase() === file.sha256.toLowerCase())
     ) {
       skippedFiles.push(file);
-      options?.onProgress?.({
+      updateHostedFileDiagnostic(lang.code, file, {
+        lastStatus: 'skipped',
+        bytesReceived: existingMatch?.fileSize || file.sizeBytes,
+        expectedBytes: file.sizeBytes,
+        expectedSha256: file.sha256,
+        computedSha256: existingMatch?.sha256,
+        lastError: undefined,
+      });
+      emitProgress(
+        {
+          languageCode: lang.code,
+          fileId: file.id,
+          fileLabel,
+          fileKind: file.kind,
+          fileIndex: idx + 1,
+          totalFiles: selectedFiles.length,
+          filePercent: 100,
+          overallPercent: Math.round(((idx + 1) / totalFiles) * 100),
+          loadedBytes: file.sizeBytes,
+          totalBytes: file.sizeBytes,
+          stage: `${fileLabel} already up to date`,
+        },
+        true
+      );
+      continue;
+    }
+
+    updateHostedFileDiagnostic(lang.code, file, {
+      lastStatus: 'downloading',
+      httpStatus: undefined,
+      bytesReceived: 0,
+      expectedBytes: file.sizeBytes,
+      expectedSha256: file.sha256,
+      computedSha256: undefined,
+      phaseSeconds: {},
+      executionThread: undefined,
+      lastError: undefined,
+    });
+
+    emitProgress(
+      {
         languageCode: lang.code,
         fileId: file.id,
         fileLabel,
         fileKind: file.kind,
         fileIndex: idx + 1,
         totalFiles: selectedFiles.length,
-        filePercent: 100,
-        overallPercent: Math.round(((idx + 1) / totalFiles) * 100),
-        loadedBytes: file.sizeBytes,
+        filePercent: 0,
+        overallPercent: Math.round(baseSliceStart),
+        loadedBytes: 0,
         totalBytes: file.sizeBytes,
-        stage: `${fileLabel} already up to date`,
-      });
-      continue;
-    }
+        stage: formatDownloadStageText(0, file.sizeBytes),
+      },
+      true
+    );
 
-    options?.onProgress?.({
-      languageCode: lang.code,
-      fileId: file.id,
-      fileLabel,
-      fileKind: file.kind,
-      fileIndex: idx + 1,
-      totalFiles: selectedFiles.length,
-      filePercent: 4,
-      overallPercent: Math.max(2, Math.round(baseSliceStart + sliceSpan * 0.04)),
-      loadedBytes: 0,
-      totalBytes: file.sizeBytes,
-      stage: `Downloading ${fileLabel}...`,
-    });
+    const fileStartedAt = Date.now();
+    let isRetrying = false;
+    let downloaded: {
+      bytes: Uint8Array;
+      actualSha256: string;
+      resolvedUrl: string;
+      httpStatus: number;
+      downloadMs: number;
+      checkMs: number;
+    };
 
-    let downloaded: { bytes: Uint8Array; actualSha256: string; resolvedUrl: string };
     try {
       downloaded = await downloadAndVerifyHostedFile(file, manifestUrl, {
+        langName: lang.name,
         signal,
+        timeouts: options?.timeouts,
         onRetrying: () => {
-          options?.onProgress?.({
-            languageCode: lang.code,
-            fileId: file.id,
-            fileLabel,
-            fileKind: file.kind,
-            fileIndex: idx + 1,
-            totalFiles: selectedFiles.length,
-            filePercent: 15,
-            overallPercent: Math.round(baseSliceStart + sliceSpan * 0.15),
-            loadedBytes: 0,
-            totalBytes: file.sizeBytes,
-            stage: `Verifying ${fileLabel} (retrying once)...`,
+          isRetrying = true;
+          updateHostedFileDiagnostic(lang.code, file, {
+            lastStatus: 'checking',
+            lastError: 'Verification mismatch, retrying once...',
           });
+          emitProgress(
+            {
+              languageCode: lang.code,
+              fileId: file.id,
+              fileLabel,
+              fileKind: file.kind,
+              fileIndex: idx + 1,
+              totalFiles: selectedFiles.length,
+              filePercent: 45,
+              overallPercent: Math.round(baseSliceStart + sliceSpan * 0.45),
+              loadedBytes: 0,
+              totalBytes: file.sizeBytes,
+              stage: 'Checking file (retrying once)...',
+            },
+            true
+          );
         },
-        onByteProgress: (loadedBytes, totalBytes) => {
-          const ratio = totalBytes > 0 ? Math.min(1, loadedBytes / totalBytes) : 0.4;
-          const filePct = Math.round(ratio * 70);
-          options?.onProgress?.({
+        onPhaseChange: (phase, info) => {
+          if (phase === 'checking') {
+            updateHostedFileDiagnostic(lang.code, file, {
+              lastStatus: 'checking',
+              httpStatus: info?.httpStatus,
+              bytesReceived: info?.bytesReceived ?? 0,
+            });
+            emitProgress(
+              {
+                languageCode: lang.code,
+                fileId: file.id,
+                fileLabel,
+                fileKind: file.kind,
+                fileIndex: idx + 1,
+                totalFiles: selectedFiles.length,
+                filePercent: 45,
+                overallPercent: Math.round(baseSliceStart + sliceSpan * 0.45),
+                loadedBytes: info?.bytesReceived ?? file.sizeBytes,
+                totalBytes: file.sizeBytes || info?.bytesReceived || 0,
+                stage: isRetrying ? 'Checking file (retrying once)...' : 'Checking file',
+              },
+              true
+            );
+          }
+        },
+        onByteProgress: (loadedBytes, totalBytes, httpStatus) => {
+          const ratio = totalBytes > 0 ? Math.min(1, loadedBytes / totalBytes) : 0;
+          const filePct = totalBytes > 0 ? Math.round(ratio * 45) : 0;
+          updateHostedFileDiagnostic(lang.code, file, {
+            lastStatus: 'downloading',
+            httpStatus,
+            bytesReceived: loadedBytes,
+          });
+          emitProgress({
             languageCode: lang.code,
             fileId: file.id,
             fileLabel,
@@ -866,15 +1409,31 @@ export async function downloadHostedLanguageFiles(
             overallPercent: Math.round(baseSliceStart + (sliceSpan * filePct) / 100),
             loadedBytes,
             totalBytes,
-            stage: `Downloading ${fileLabel}...`,
+            stage: formatDownloadStageText(loadedBytes, totalBytes),
           });
         },
       });
     } catch (err) {
-      if (isAbortError(err)) throw err;
-      const errMsg =
-        err instanceof Error ? err.message : FRIENDLY_SERVER_ERROR;
+      if (isAbortError(err)) {
+        updateHostedFileDiagnostic(lang.code, file, {
+          lastStatus: 'cancelled',
+          lastError: 'Cancelled',
+        });
+        throw err;
+      }
+      const errMsg = err instanceof Error ? err.message : FRIENDLY_SERVER_ERROR;
       const errKind = err instanceof HostedFileError ? err.kind : 'network';
+      updateHostedFileDiagnostic(lang.code, file, {
+        lastStatus: 'failed',
+        httpStatus: err instanceof HostedFileError ? err.httpStatus : undefined,
+        bytesReceived: err instanceof HostedFileError ? (err.bytesReceived ?? 0) : 0,
+        computedSha256: err instanceof HostedFileError ? err.computedSha256 : undefined,
+        phaseSecondsPatch: err instanceof HostedFileError ? err.phaseSeconds : undefined,
+        lastError:
+          err instanceof HostedFileError && err.httpStatus && errMsg === FRIENDLY_SERVER_ERROR
+            ? `HTTP ${err.httpStatus}: ${errMsg}`
+            : errMsg,
+      });
       failedFiles.push({
         languageCode: lang.code,
         file,
@@ -886,7 +1445,21 @@ export async function downloadHostedLanguageFiles(
 
     throwIfAborted(signal);
 
+    updateHostedFileDiagnostic(lang.code, file, {
+      lastStatus: 'importing',
+      httpStatus: downloaded.httpStatus,
+      bytesReceived: downloaded.bytes.byteLength,
+      computedSha256: downloaded.actualSha256,
+      phaseSecondsPatch: {
+        downloading: roundSeconds(downloaded.downloadMs),
+        checking: roundSeconds(downloaded.checkMs),
+      },
+      lastError: undefined,
+    });
+
     // Import verified bytes into IndexedDB
+    const importStartedAt = Date.now();
+    let savingStartedAt = 0;
     try {
       const fileName = extractFileNameFromUrl(
         downloaded.resolvedUrl,
@@ -894,8 +1467,26 @@ export async function downloadHostedLanguageFiles(
       );
       const uniqueImportId = `hosted-${lang.code}-${file.id}-${Date.now()}-${idx}`;
       let createdImportId = uniqueImportId;
+      let executionThread: 'worker' | 'main-thread' | undefined = undefined;
 
-      if (file.kind === 'dictionary' || file.kind === 'frequency') {
+      if (file.kind === 'dictionary' || file.kind === 'frequency' || file.kind === 'forms') {
+        emitProgress(
+          {
+            languageCode: lang.code,
+            fileId: file.id,
+            fileLabel,
+            fileKind: file.kind,
+            fileIndex: idx + 1,
+            totalFiles: selectedFiles.length,
+            filePercent: 45,
+            overallPercent: Math.round(baseSliceStart + sliceSpan * 0.45),
+            loadedBytes: downloaded.bytes.byteLength,
+            totalBytes: downloaded.bytes.byteLength,
+            stage: 'Importing entries...',
+          },
+          true
+        );
+
         const importRes = await importCustomLanguageJsonOrCsv(
           lang.code,
           downloaded.bytes,
@@ -913,27 +1504,68 @@ export async function downloadHostedLanguageFiles(
             version: manifest.version,
             signal,
             skipInstalledPackUpdate: true,
-            onProgress: (pct, stage) => {
-              const filePct = Math.min(98, 70 + Math.round((pct / 100) * 28));
-              options?.onProgress?.({
-                languageCode: lang.code,
-                fileId: file.id,
-                fileLabel,
-                fileKind: file.kind,
-                fileIndex: idx + 1,
-                totalFiles: selectedFiles.length,
-                filePercent: filePct,
-                overallPercent: Math.round(baseSliceStart + (sliceSpan * filePct) / 100),
-                loadedBytes: downloaded.bytes.byteLength,
-                totalBytes: downloaded.bytes.byteLength,
-                stage,
-              });
+            workerStartupTimeoutMs: options?.timeouts?.workerStartupTimeoutMs,
+            importNoProgressTimeoutMs:
+              options?.timeouts?.importNoProgressTimeoutMs ??
+              options?.timeouts?.phaseNoProgressTimeoutMs ??
+              PHASE_NO_PROGRESS_TIMEOUT_MS,
+            onProgress: (pct, stage, meta) => {
+              const phase = meta?.phase || 'importing';
+              if (phase === 'saving' && savingStartedAt === 0) {
+                savingStartedAt = Date.now();
+                updateHostedFileDiagnostic(lang.code, file, {
+                  lastStatus: 'saving',
+                  phaseSecondsPatch: {
+                    importing: roundSeconds(savingStartedAt - importStartedAt),
+                  },
+                });
+              }
+              const filePct =
+                phase === 'saving'
+                  ? Math.max(92, Math.min(99, 45 + Math.round((pct / 100) * 54)))
+                  : Math.min(92, 45 + Math.round((pct / 100) * 47));
+              emitProgress(
+                {
+                  languageCode: lang.code,
+                  fileId: file.id,
+                  fileLabel,
+                  fileKind: file.kind,
+                  fileIndex: idx + 1,
+                  totalFiles: selectedFiles.length,
+                  filePercent: filePct,
+                  overallPercent: Math.round(baseSliceStart + (sliceSpan * filePct) / 100),
+                  loadedBytes: downloaded.bytes.byteLength,
+                  totalBytes: downloaded.bytes.byteLength,
+                  stage: stage || (phase === 'saving' ? 'Saving' : 'Importing entries...'),
+                },
+                phase === 'saving'
+              );
             },
           }
         );
         createdImportId = importRes.importId;
+        executionThread = importRes.executionThread;
       } else {
         // kind === 'credits'
+        savingStartedAt = Date.now();
+        updateHostedFileDiagnostic(lang.code, file, { lastStatus: 'saving' });
+        emitProgress(
+          {
+            languageCode: lang.code,
+            fileId: file.id,
+            fileLabel,
+            fileKind: file.kind,
+            fileIndex: idx + 1,
+            totalFiles: selectedFiles.length,
+            filePercent: 95,
+            overallPercent: Math.round(baseSliceStart + sliceSpan * 0.95),
+            loadedBytes: downloaded.bytes.byteLength,
+            totalBytes: downloaded.bytes.byteLength,
+            stage: 'Saving',
+          },
+          true
+        );
+
         const creditsText = isGzipBytes(downloaded.bytes)
           ? await decompressGzipBytesToText(downloaded.bytes)
           : new TextDecoder('utf-8').decode(downloaded.bytes);
@@ -948,6 +1580,7 @@ export async function downloadHostedLanguageFiles(
           fingerprint: file.sha256 || downloaded.actualSha256,
           date: now,
           entryCount: 0,
+          durationMs: Math.max(1, now - fileStartedAt),
           version: manifest.version,
           description: `${lang.name} Data Credits`,
           sourceTag: 'hosted',
@@ -967,6 +1600,11 @@ export async function downloadHostedLanguageFiles(
           updatedAt: now,
         });
       }
+
+      if (savingStartedAt === 0) {
+        savingStartedAt = Date.now();
+      }
+      const importElapsedMs = Math.max(0, savingStartedAt - importStartedAt);
 
       // Safely remove superseded hosted imports (same hostedFileId or explicit replaces / common->full)
       const currentLangImports = await db.imports
@@ -995,28 +1633,63 @@ export async function downloadHostedLanguageFiles(
         replacedImportIds.push(oldImp.importId);
       }
 
+      const savingElapsedMs = Math.max(1, Date.now() - savingStartedAt);
+      updateHostedFileDiagnostic(lang.code, file, {
+        lastStatus: 'ok',
+        executionThread,
+        phaseSecondsPatch: {
+          importing: roundSeconds(importElapsedMs),
+          saving: roundSeconds(savingElapsedMs),
+        },
+        lastError: undefined,
+      });
+
       installedFiles.push(file);
       totalBytesInstalled += downloaded.bytes.byteLength;
 
-      options?.onProgress?.({
-        languageCode: lang.code,
-        fileId: file.id,
-        fileLabel,
-        fileKind: file.kind,
-        fileIndex: idx + 1,
-        totalFiles: selectedFiles.length,
-        filePercent: 100,
-        overallPercent: Math.round(((idx + 1) / totalFiles) * 100),
-        loadedBytes: downloaded.bytes.byteLength,
-        totalBytes: downloaded.bytes.byteLength,
-        stage: `Installed ${fileLabel}`,
-      });
+      emitProgress(
+        {
+          languageCode: lang.code,
+          fileId: file.id,
+          fileLabel,
+          fileKind: file.kind,
+          fileIndex: idx + 1,
+          totalFiles: selectedFiles.length,
+          filePercent: 100,
+          overallPercent: Math.round(((idx + 1) / totalFiles) * 100),
+          loadedBytes: downloaded.bytes.byteLength,
+          totalBytes: downloaded.bytes.byteLength,
+          stage: 'Saving',
+        },
+        true
+      );
     } catch (err) {
-      if (isAbortError(err)) throw err;
+      if (isAbortError(err)) {
+        updateHostedFileDiagnostic(lang.code, file, {
+          lastStatus: 'cancelled',
+          lastError: 'Cancelled',
+        });
+        throw err;
+      }
+      const isTimeout = err instanceof ImportPhaseTimeoutError;
+      const errMsg = isTimeout
+        ? formatStoppedPhaseMessage(lang.name, file, err.phase)
+        : err instanceof Error
+        ? err.message
+        : `Failed to import ${fileLabel}.`;
+      const failPhase: HostedDiagnosticPhase = isTimeout ? err.phase : 'importing';
+      const elapsedSinceImport = Math.max(1, Date.now() - importStartedAt);
+      updateHostedFileDiagnostic(lang.code, file, {
+        lastStatus: 'failed',
+        phaseSecondsPatch: {
+          [failPhase]: roundSeconds(elapsedSinceImport),
+        },
+        lastError: errMsg,
+      });
       failedFiles.push({
         languageCode: lang.code,
         file,
-        error: err instanceof Error ? err.message : `Failed to import ${fileLabel}.`,
+        error: errMsg,
         kind: 'import',
       });
     }
@@ -1052,6 +1725,7 @@ export async function installCompleteHostedDictionary(
   manifestUrl: string,
   options?: {
     signal?: AbortSignal;
+    timeouts?: HostedWatchdogTimeouts;
     onProgress?: (progress: HostedFileDownloadProgress) => void;
   }
 ): Promise<HostedLanguageInstallResult> {
@@ -1064,8 +1738,151 @@ export async function installCompleteHostedDictionary(
   return downloadHostedLanguageFiles(lang, manifest, manifestUrl, {
     filesToInstall: [fullFile],
     signal: options?.signal,
+    timeouts: options?.timeouts,
     onProgress: options?.onProgress,
   });
+}
+
+/**
+ * Developer utility: downloads and verifies all files for a single language WITHOUT importing
+ * into IndexedDB dictionary/frequency/forms tables, updating per-file diagnostics and returning results.
+ */
+export async function testHostedLanguageFiles(
+  lang: HostedCatalogLanguage,
+  manifestUrl: string,
+  options?: {
+    filesToTest?: HostedCatalogFile[];
+    signal?: AbortSignal;
+    timeouts?: HostedWatchdogTimeouts;
+    onFileChecked?: (index: number, total: number, row: HostedFileCheckResult) => void;
+  }
+): Promise<HostedFileCheckResult[]> {
+  const targets = (options?.filesToTest ?? lang.files)
+    .slice()
+    .sort((a, b) => fileInstallOrder(a.kind) - fileInstallOrder(b.kind));
+  const results: HostedFileCheckResult[] = [];
+
+  for (let i = 0; i < targets.length; i++) {
+    throwIfAborted(options?.signal);
+    const file = targets[i];
+    const resolvedUrl = resolveHostedFileUrl(file.url, manifestUrl);
+    const label = file.label || `${lang.name} (${file.kind})`;
+
+    updateHostedFileDiagnostic(lang.code, file, {
+      lastStatus: 'downloading',
+      httpStatus: undefined,
+      bytesReceived: 0,
+      expectedBytes: file.sizeBytes,
+      expectedSha256: file.sha256,
+      computedSha256: undefined,
+      phaseSeconds: {},
+      lastError: undefined,
+    });
+
+    let row: HostedFileCheckResult;
+    try {
+      const downloaded = await downloadAndVerifyHostedFile(file, manifestUrl, {
+        langName: lang.name,
+        signal: options?.signal,
+        timeouts: options?.timeouts,
+        onPhaseChange: (phase, info) => {
+          updateHostedFileDiagnostic(lang.code, file, {
+            lastStatus: phase,
+            httpStatus: info?.httpStatus,
+            bytesReceived: info?.bytesReceived ?? 0,
+          });
+        },
+        onByteProgress: (loadedBytes, _totalBytes, httpStatus) => {
+          updateHostedFileDiagnostic(lang.code, file, {
+            lastStatus: 'downloading',
+            httpStatus,
+            bytesReceived: loadedBytes,
+          });
+        },
+      });
+
+      const phaseSeconds: Partial<Record<HostedDiagnosticPhase, number>> = {
+        downloading: roundSeconds(downloaded.downloadMs),
+        checking: roundSeconds(downloaded.checkMs),
+      };
+      updateHostedFileDiagnostic(lang.code, file, {
+        lastStatus: 'ok',
+        httpStatus: downloaded.httpStatus,
+        bytesReceived: downloaded.bytes.byteLength,
+        computedSha256: downloaded.actualSha256,
+        phaseSeconds,
+        lastError: undefined,
+      });
+
+      row = {
+        languageCode: lang.code,
+        languageName: lang.name,
+        fileId: file.id,
+        kind: file.kind,
+        variant: file.variant,
+        label,
+        url: downloaded.resolvedUrl,
+        expectedBytes: file.sizeBytes,
+        actualBytes: downloaded.bytes.byteLength,
+        expectedSha256: file.sha256,
+        actualSha256: downloaded.actualSha256,
+        httpStatus: downloaded.httpStatus,
+        ok: true,
+        phaseSeconds,
+      };
+    } catch (err) {
+      if (isAbortError(err)) {
+        updateHostedFileDiagnostic(lang.code, file, {
+          lastStatus: 'cancelled',
+          lastError: 'Cancelled',
+        });
+        throw err;
+      }
+      const errMsg = err instanceof Error ? err.message : FRIENDLY_SERVER_ERROR;
+      const httpStatus = err instanceof HostedFileError ? err.httpStatus : undefined;
+      const bytesReceived = err instanceof HostedFileError ? err.bytesReceived : undefined;
+      const computedSha256 = err instanceof HostedFileError ? err.computedSha256 : undefined;
+      const phaseSeconds = err instanceof HostedFileError ? err.phaseSeconds : undefined;
+
+      updateHostedFileDiagnostic(lang.code, file, {
+        lastStatus: 'failed',
+        httpStatus,
+        bytesReceived: bytesReceived ?? 0,
+        computedSha256,
+        phaseSecondsPatch: phaseSeconds,
+        lastError:
+          httpStatus && errMsg === FRIENDLY_SERVER_ERROR
+            ? `HTTP ${httpStatus}: ${errMsg}`
+            : errMsg,
+      });
+
+      row = {
+        languageCode: lang.code,
+        languageName: lang.name,
+        fileId: file.id,
+        kind: file.kind,
+        variant: file.variant,
+        label,
+        url: resolvedUrl,
+        expectedBytes: file.sizeBytes,
+        actualBytes: bytesReceived,
+        expectedSha256: file.sha256,
+        actualSha256: computedSha256,
+        httpStatus,
+        ok: false,
+        error:
+          httpStatus && errMsg === FRIENDLY_SERVER_ERROR
+            ? `HTTP ${httpStatus}: ${errMsg}`
+            : errMsg,
+        phaseSeconds,
+      };
+    }
+
+    results.push(row);
+    options?.onFileChecked?.(i + 1, targets.length, row);
+  }
+
+  return results;
 }
 
 /**
@@ -1077,6 +1894,7 @@ export async function downloadSelectedHostedLanguages(
   manifestUrl: string,
   options?: {
     signal?: AbortSignal;
+    timeouts?: HostedWatchdogTimeouts;
     onProgress?: (progress: HostedBatchProgress) => void;
   }
 ): Promise<HostedBatchInstallResult> {
@@ -1099,12 +1917,13 @@ export async function downloadSelectedHostedLanguages(
       totalLanguages: languages.length,
       currentLanguageCode: lang.code,
       currentLanguageName: lang.name,
-      overallPercent: Math.max(2, Math.round(basePct)),
+      overallPercent: Math.round(basePct),
       stage: `Downloading ${lang.name} (${i + 1} of ${languages.length})...`,
     });
 
     const res = await downloadHostedLanguageFiles(lang, manifest, manifestUrl, {
       signal,
+      timeouts: options?.timeouts,
       onProgress: (fp) => {
         options?.onProgress?.({
           languageIndex: i + 1,

@@ -781,7 +781,7 @@ export async function postMergeJapaneseTokens(tokens: Token[]): Promise<Token[]>
         .anyOf(Array.from(lookupKeys))
         .toArray();
       const sortedRows = dbRows
-        .filter((r) => !r.languageCode || r.languageCode === 'ja')
+        .filter((r) => (!r.languageCode || r.languageCode === 'ja') && !r.kinds?.includes('sentences'))
         .sort((a, b) => (b.priorityScore || 0) - (a.priorityScore || 0));
 
       for (const row of sortedRows) {

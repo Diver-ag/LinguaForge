@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { getAllLanguagePacks } from '../../packs/registry';
 import {
   db,
-  type DownloadedPackAsset,
   getDictionaryMeta,
   getImports,
   deleteImportInBatches,
@@ -84,11 +83,6 @@ export const LanguagePacksView: React.FC = () => {
   const { activeLanguageId, setActiveLanguage } = useAppStore();
   const allPacks = getAllLanguagePacks();
   const [devSettings, setDevSettings] = useState<DeveloperSettings>(DEFAULT_DEVELOPER_SETTINGS);
-
-  // Storage and asset states
-  const [downloadedAssets, setDownloadedAssets] = useState<Record<string, DownloadedPackAsset>>({});
-  const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
-  const [isDownloading, setIsDownloading] = useState<Record<string, boolean>>({});
 
   // Kuromoji offline cache state
   const [kuromojiCache, setKuromojiCache] = useState<{
@@ -251,20 +245,16 @@ export const LanguagePacksView: React.FC = () => {
       const loadedDev = await getDeveloperSettings();
       setDevSettings(loadedDev);
 
-      // 1. Downloaded assets records
-      const items = await db.downloadedAssets.toArray();
-      const map: Record<string, DownloadedPackAsset> = {};
-      for (const item of items) {
-        map[`${item.packId}:${item.assetId}`] = item;
-      }
-      setDownloadedAssets(map);
-
-      // 2. Kuromoji Cache Storage check
+      // 1. Kuromoji Cache Storage check
       const kCache = await getKuromojiCacheStatus();
       setKuromojiCache(kCache);
 
-      // 3. JMdict & per-language real table counts & metadata
-      const count = await db.jmdictEntries.where('languageCode').equals('ja').count();
+      // 2. JMdict & per-language real table counts & metadata (excluding sentences)
+      const count = await db.jmdictEntries
+        .where('languageCode')
+        .equals('ja')
+        .filter((r) => !r.kinds?.includes('sentences'))
+        .count();
       setActualJmdictCount(count);
       const meta = await getDictionaryMeta('ja');
       setDictMeta(meta);
@@ -470,65 +460,26 @@ export const LanguagePacksView: React.FC = () => {
     setShowImportModal(true);
   };
 
-  // Handle Kuromoji and generic asset downloads
-  const handleDownloadAsset = async (packId: string, asset: any) => {
-    const key = `${packId}:${asset.id}`;
-
-    if (asset.id === 'kuromoji-dict') {
-      setIsInstallingKuromoji(true);
-      setKuromojiProgress(0);
-      try {
-        const totalBytes = await installKuromojiOffline((pct) => {
-          setKuromojiProgress(pct);
-        });
-        await db.downloadedAssets.put({
-          packId,
-          assetId: asset.id,
-          name: asset.name,
-          version: asset.version,
-          sizeBytes: totalBytes,
-          installedAt: Date.now(),
-        });
-        await logEvent('kuromoji_cached', { totalBytes });
-      } catch (err: any) {
-        console.error('Failed to cache Kuromoji:', err);
-      } finally {
-        setIsInstallingKuromoji(false);
-        await loadAllStatuses();
-      }
-      return;
+  // Real Kuromoji offline cache install / remove handlers
+  const handleInstallKuromoji = async (packId: string) => {
+    setIsInstallingKuromoji(true);
+    setKuromojiProgress(0);
+    try {
+      const totalBytes = await installKuromojiOffline((pct) => {
+        setKuromojiProgress(pct);
+      });
+      await logEvent('kuromoji_cached', { packId, totalBytes });
+    } catch (err: any) {
+      console.error('Failed to cache Kuromoji:', err);
+    } finally {
+      setIsInstallingKuromoji(false);
+      await loadAllStatuses();
     }
-
-    setIsDownloading((prev) => ({ ...prev, [key]: true }));
-    setDownloadProgress((prev) => ({ ...prev, [key]: 0 }));
-
-    for (let progress = 10; progress <= 100; progress += 20) {
-      await new Promise((r) => setTimeout(r, 100));
-      setDownloadProgress((prev) => ({ ...prev, [key]: Math.min(100, progress) }));
-    }
-
-    const downloadedItem: DownloadedPackAsset = {
-      packId,
-      assetId: asset.id,
-      name: asset.name,
-      version: asset.version,
-      sizeBytes: asset.sizeBytes,
-      installedAt: Date.now(),
-    };
-
-    await db.downloadedAssets.put(downloadedItem);
-    await logEvent('pack_asset_downloaded', { packId, assetId: asset.id });
-
-    setIsDownloading((prev) => ({ ...prev, [key]: false }));
-    await loadAllStatuses();
   };
 
-  const handleDeleteGenericAsset = async (packId: string, assetId: string) => {
-    if (assetId === 'kuromoji-dict') {
-      await deleteKuromojiOfflineCache();
-    }
-    await db.downloadedAssets.where({ packId, assetId }).delete();
-    await logEvent('pack_asset_deleted', { packId, assetId });
+  const handleDeleteKuromoji = async (packId: string) => {
+    await deleteKuromojiOfflineCache();
+    await logEvent('pack_asset_deleted', { packId, assetId: 'kuromoji-dict' });
     await loadAllStatuses();
   };
 
@@ -1649,91 +1600,44 @@ export const LanguagePacksView: React.FC = () => {
                 )}
               </div>
 
-              {/* Downloadable Assets */}
+              {/* Real Installed Assets & Tokenizer Cache */}
               <div className="p-6 space-y-4">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
                   <HardDrive className="w-4 h-4" />
-                  Language Pack Assets & Models ({pack.assetsManifest.length})
+                  Installed Datasets &amp; Models ({packImports.length + (isJapanese ? 1 : 0)})
                 </h3>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {pack.assetsManifest.map((asset) => {
-                    const key = `${pack.id}:${asset.id}`;
-
-                    let isInstalled = false;
-                    let displaySize = '—';
-                    let displayVersion = '—';
-
-                    if (asset.id === 'jmdict-core') {
-                      isInstalled = packImports.some((i) => i.kind === 'dictionary');
-                      if (isInstalled) {
-                        displaySize = dictMeta?.sizeBytes
-                          ? `${(dictMeta.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
-                          : 'Indexed';
-                        displayVersion = dictMeta?.version || 'imported';
-                      }
-                    } else if (asset.id === 'kuromoji-dict') {
-                      isInstalled = kuromojiCache.isInstalled;
-                      if (isInstalled) {
-                        displaySize = `${(kuromojiCache.sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
-                        displayVersion = `${kuromojiCache.fileCount} cached files`;
-                      }
-                    } else {
-                      const downloaded = downloadedAssets[key];
-                      isInstalled = !!downloaded;
-                      if (downloaded) {
-                        displaySize = `${(downloaded.sizeBytes / (1024 * 1024)).toFixed(1)} MB`;
-                        displayVersion = downloaded.version;
-                      }
-                    }
-
-                    const inProgress = isDownloading[key] || (asset.id === 'kuromoji-dict' && isInstallingKuromoji);
-                    const progress = asset.id === 'kuromoji-dict' ? kuromojiProgress : (downloadProgress[key] || 0);
-
+                  {packImports.map((imp) => {
+                    const hasRealData = imp.entryCount > 0;
+                    const sizeLabel =
+                      imp.fileSize >= 1024 * 1024
+                        ? `${(imp.fileSize / (1024 * 1024)).toFixed(1)} MB`
+                        : `${Math.max(1, Math.round(imp.fileSize / 1024))} KB`;
                     return (
                       <div
-                        key={asset.id}
+                        key={imp.importId}
                         className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/40 flex flex-col justify-between space-y-3"
                       >
                         <div className="space-y-1">
                           <div className="flex items-start justify-between gap-2">
-                            <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                              {asset.name}
+                            <h4 className="font-bold text-sm text-slate-900 dark:text-white break-all">
+                              {imp.fileName}
                             </h4>
                             <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold shrink-0">
-                              {isInstalled ? displaySize : 'Not installed'}
+                              {sizeLabel}
                             </span>
                           </div>
-                          <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
-                            {asset.description}
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {imp.kind} · {imp.entryCount.toLocaleString()} entries
                           </p>
-                          <div className="text-[11px] text-slate-400 flex items-center gap-2 pt-1">
-                            {isInstalled ? (
-                              <span>v{displayVersion}</span>
-                            ) : (
-                              <span>Online remote resource</span>
-                            )}
+                          <div className="text-[11px] text-slate-400">
+                            {imp.version ? `v${imp.version}` : 'Local import'}
                           </div>
                         </div>
 
-                        {/* Progress */}
-                        {inProgress && (
-                          <div className="space-y-1">
-                            <div className="flex justify-between text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-                              <span>Downloading & caching...</span>
-                              <span>{progress}%</span>
-                            </div>
-                            <div className="w-full h-2 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
-                              <div
-                                style={{ width: `${progress}%` }}
-                                className="h-full bg-indigo-600 transition-all duration-150"
-                              />
-                            </div>
-                          </div>
-                        )}
-
                         <div className="flex items-center justify-between pt-1">
-                          {isInstalled ? (
+                          {hasRealData ? (
                             <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                               <Check className="w-4 h-4" />
                               Installed
@@ -1744,40 +1648,95 @@ export const LanguagePacksView: React.FC = () => {
                             </span>
                           )}
 
-                          <div className="flex items-center gap-1.5">
-                            {!isInstalled ? (
-                              asset.id === 'jmdict-core' ? (
-                                <button
-                                  onClick={() => openImportModal(pack.id, 'dictionary')}
-                                  className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition shadow-sm"
-                                >
-                                  <Upload className="w-3.5 h-3.5" />
-                                  Import
-                                </button>
-                              ) : (
-                                <button
-                                  onClick={() => handleDownloadAsset(pack.id, asset)}
-                                  disabled={inProgress}
-                                  className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold transition shadow-sm"
-                                >
-                                  <DownloadCloud className="w-3.5 h-3.5" />
-                                  Install
-                                </button>
-                              )
-                            ) : asset.id === 'kuromoji-dict' ? (
-                              <button
-                                onClick={() => handleDeleteGenericAsset(pack.id, asset.id)}
-                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 transition"
-                                title="Remove offline cached asset"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            ) : null}
-                          </div>
+                          <button
+                            onClick={() => openDeleteImportModal(imp)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 transition"
+                            title="Remove imported dataset"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
                     );
                   })}
+
+                  {isJapanese && (
+                    <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-800/40 flex flex-col justify-between space-y-3">
+                      <div className="space-y-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <h4 className="font-bold text-sm text-slate-900 dark:text-white">
+                            Kuromoji Morphological Dictionary (IPADIC)
+                          </h4>
+                          <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 font-semibold shrink-0">
+                            {kuromojiCache.isInstalled
+                              ? `${(kuromojiCache.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                              : 'Not cached'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Offline tokenizer dictionary cached in browser CacheStorage.
+                        </p>
+                        {kuromojiCache.isInstalled && (
+                          <div className="text-[11px] text-slate-400">
+                            {kuromojiCache.fileCount} cached files
+                          </div>
+                        )}
+                      </div>
+
+                      {isInstallingKuromoji && (
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                            <span>Downloading &amp; caching...</span>
+                            <span>{kuromojiProgress}%</span>
+                          </div>
+                          <div className="w-full h-2 bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                            <div
+                              style={{ width: `${kuromojiProgress}%` }}
+                              className="h-full bg-indigo-600 transition-all duration-150"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between pt-1">
+                        {kuromojiCache.isInstalled ? (
+                          <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                            <Check className="w-4 h-4" />
+                            Installed
+                          </span>
+                        ) : (
+                          <span className="text-xs text-slate-400 font-medium">
+                            Not installed
+                          </span>
+                        )}
+
+                        {!kuromojiCache.isInstalled ? (
+                          <button
+                            onClick={() => handleInstallKuromoji(pack.id)}
+                            disabled={isInstallingKuromoji}
+                            className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold transition shadow-sm"
+                          >
+                            <DownloadCloud className="w-3.5 h-3.5" />
+                            Cache Offline
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => handleDeleteKuromoji(pack.id)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 transition"
+                            title="Remove offline cached tokenizer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {!isJapanese && packImports.length === 0 && (
+                    <div className="p-4 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+                      No datasets imported yet for {pack.name}.
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

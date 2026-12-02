@@ -14,14 +14,22 @@ import {
   fetchHostedCatalogManifest,
   getCachedHostedManifest,
   getHostedCreditsCache,
+  getHostedFileDiagnostics,
   getHostedManifestUrl,
   installCompleteHostedDictionary,
   parseHostedCatalogManifest,
   removeHostedLanguagePack,
+  resetHostedFileDiagnosticsForTest,
   resolveHostedFileUrl,
+  testHostedLanguageFiles,
   type HostedCatalogManifest,
 } from '../hostedCatalog';
-import { importCustomLanguageJsonOrCsv } from '../packManager';
+import {
+  WORKER_UNAVAILABLE_NOTE,
+  getImportWorkerStatus,
+  importCustomLanguageJsonOrCsv,
+  resetImportWorkerStatusForTest,
+} from '../packManager';
 import { saveDeveloperSettings } from '../studySettings';
 import { getLanguagePack } from '../../packs/registry';
 
@@ -184,7 +192,8 @@ async function runTests() {
     'https://other.example.com/a.csv'
   );
 
-  // Default URL check + DeveloperSettings custom URL check
+  // Default URL check (@v4.0) + DeveloperSettings custom URL check
+  assert.equal(DEFAULT_HOSTED_MANIFEST_URL.includes('@v4.0/'), true);
   assert.equal(await getHostedManifestUrl(), DEFAULT_HOSTED_MANIFEST_URL);
   await saveDeveloperSettings({ hostedManifestUrl: manifestUrl });
   assert.equal(await getHostedManifestUrl(), manifestUrl);
@@ -482,6 +491,283 @@ async function runTests() {
     assert.ok(await db.cards.get('card-keep-1'));
     assert.ok(await db.lookups.get(keepLookupId));
     assert.ok(await db.documents.get(keepDocId));
+
+    // 10. Hosted kind: "forms" incremental upgrade (@v3.2 -> @v4.0), progress stage formatting, durationMs, and cleanup
+    const esV32Manifest: HostedCatalogManifest = {
+      ...parsed,
+      languages: [esLang],
+    };
+    await downloadHostedLanguageFiles(esLang, esV32Manifest, manifestUrl);
+    const hitsDictBeforeFormsUpdate =
+      hitCounts['https://cdn.example.com/catalog/v3.2/packs/es/es-common.csv'] || 0;
+
+    const esFormsCsv = encoder.encode('form,lemma\nhablando,hablar\nhablamos,hablar\naguas,agua\nmadrugando,madrugar\n');
+    const esFormsUrl = 'https://cdn.example.com/catalog/v4.0/packs/es/es-forms.csv';
+    fileMap[esFormsUrl] = esFormsCsv;
+    const esV4Lang = {
+      ...esLang,
+      defaultDownloadBytes: esLang.defaultDownloadBytes + esFormsCsv.byteLength,
+      files: [
+        ...esLang.files,
+        {
+          id: 'es-forms',
+          kind: 'forms' as const,
+          variant: 'default',
+          label: 'Spanish Word Forms',
+          url: esFormsUrl,
+          sizeBytes: esFormsCsv.byteLength,
+          sha256: sha256Of(esFormsCsv),
+          installByDefault: true,
+        },
+      ],
+    };
+    const v4Manifest: HostedCatalogManifest = {
+      schema: 1,
+      version: '4.0.0',
+      languages: [esV4Lang],
+    };
+
+    const statusForV4 = await computeHostedLanguageStatus(esV4Lang);
+    assert.equal(statusForV4.isInstalled, true);
+    assert.equal(statusForV4.updateAvailable, true);
+    assert.deepEqual(
+      statusForV4.filesToUpdate.map((f) => f.id),
+      ['es-forms'],
+      'Upgrade from v3.2 -> v4.0 must mark ONLY the new forms file for download'
+    );
+
+    const v4Stages: string[] = [];
+    const v4Percents: number[] = [];
+    const v4UpdateRes = await downloadHostedLanguageFiles(esV4Lang, v4Manifest, manifestUrl, {
+      filesToInstall: statusForV4.filesToUpdate,
+      onProgress: (p) => {
+        v4Stages.push(p.stage);
+        v4Percents.push(p.overallPercent);
+      },
+    });
+    assert.equal(v4UpdateRes.failedFiles.length, 0);
+    assert.equal(v4UpdateRes.installedFiles.map((f) => f.id).join(','), 'es-forms');
+    assert.equal(
+      hitCounts['https://cdn.example.com/catalog/v3.2/packs/es/es-common.csv'],
+      hitsDictBeforeFormsUpdate,
+      'Incremental update must NOT re-download dictionary'
+    );
+    assert.equal(v4Percents[0], 0, 'First progress value must be 0% until real bytes arrive');
+    assert.equal(
+      v4Stages.some((s) => s.startsWith('Downloading')),
+      true,
+      `Expected Downloading stage, got: ${v4Stages.join(' | ')}`
+    );
+    assert.equal(
+      v4Stages.some((s) => s === 'Checking file'),
+      true,
+      `Expected Checking file stage, got: ${v4Stages.join(' | ')}`
+    );
+    assert.equal(
+      v4Stages.some((s) => s.startsWith('Importing')),
+      true,
+      `Expected Importing stage, got: ${v4Stages.join(' | ')}`
+    );
+    assert.equal(
+      v4Stages.some((s) => s === 'Saving'),
+      true,
+      `Expected Saving stage, got: ${v4Stages.join(' | ')}`
+    );
+
+    const hablandoLookup = await esPack.lookup('hablando');
+    assert.ok(hablandoLookup && hablandoLookup.word === 'hablar');
+    assert.equal(hablandoLookup.inflectedSurface, 'hablando');
+    assert.equal(hablandoLookup.isSampleFallback, false);
+
+    const esImportsNow = await db.imports.where('languageCode').equals('es').toArray();
+    const formsImp = esImportsNow.find((imp) => imp.kind === 'forms');
+    assert.ok(formsImp && typeof formsImp.durationMs === 'number' && formsImp.durationMs >= 0);
+
+    // Removing hosted Spanish cleans up packForms as well (only starter fallback remains if word is in starter lexicon)
+    await removeHostedLanguagePack('es', { includeManual: false });
+    assert.equal(await db.packForms.where('languageCode').equals('es').count(), 0);
+    const hablandoAfterRemove = await esPack.lookup('hablando');
+    assert.equal(hablandoAfterRemove === null || hablandoAfterRemove.isSampleFallback === true, true);
+
+    // 11. Worker startup timeout (silent stall), error fallback, and main-thread batched import
+    const koDictCsv = encoder.encode('word,reading,meaning,pos,level\n한국,hanguk,Korea,noun,1\n사랑,sarang,love,noun,1\n');
+    const koDictUrl = 'https://cdn.example.com/catalog/v4.0/packs/ko/ko-common.csv';
+    fileMap[koDictUrl] = koDictCsv;
+    const koLang = {
+      code: 'ko',
+      name: 'Korean',
+      nativeName: '한국어',
+      badge: '🇰🇷',
+      levelSystem: 'TOPIK',
+      license: 'CC BY-SA 4.0',
+      sources: 'KENGDIC',
+      defaultDownloadBytes: koDictCsv.byteLength,
+      files: [
+        {
+          id: 'ko-dict-common',
+          kind: 'dictionary' as const,
+          variant: 'common',
+          label: 'Korean Common Dictionary',
+          url: koDictUrl,
+          sizeBytes: koDictCsv.byteLength,
+          sha256: sha256Of(koDictCsv),
+          installByDefault: true,
+        },
+      ],
+    };
+    const koManifest: HostedCatalogManifest = {
+      schema: 1,
+      version: '4.0.0',
+      languages: [koLang],
+    };
+
+    const origWorker = (globalThis as any).Worker;
+    try {
+      // 11a. Worker hangs silently on startup -> terminates after timeout and falls back to main thread
+      resetImportWorkerStatusForTest();
+      let terminatedSilentWorker = false;
+      (globalThis as any).Worker = class HangingWorker {
+        onmessage: ((ev: any) => void) | null = null;
+        onerror: ((ev: any) => void) | null = null;
+        postMessage() {
+          // Never emits ready or progress
+        }
+        terminate() {
+          terminatedSilentWorker = true;
+        }
+      };
+
+      const koFallbackRes = await importCustomLanguageJsonOrCsv(
+        'ko',
+        koDictCsv,
+        'dictionary',
+        'ko-common.csv',
+        { sourceTag: 'manual', workerStartupTimeoutMs: 35 }
+      );
+      assert.equal(terminatedSilentWorker, true, 'Stalled worker must be terminated');
+      assert.equal(koFallbackRes.executionThread, 'main-thread');
+      assert.equal(koFallbackRes.importedCount, 2);
+      assert.equal(getImportWorkerStatus().unavailable, true);
+      assert.equal(getImportWorkerStatus().reason, WORKER_UNAVAILABLE_NOTE);
+
+      // 11b. Worker fires onerror immediately -> falls back to main thread
+      resetImportWorkerStatusForTest();
+      let terminatedErrWorker = false;
+      (globalThis as any).Worker = class ErrorWorker {
+        onmessage: ((ev: any) => void) | null = null;
+        onerror: ((ev: any) => void) | null = null;
+        postMessage() {
+          setTimeout(() => this.onerror?.(new Event('error')), 5);
+        }
+        terminate() {
+          terminatedErrWorker = true;
+        }
+      };
+      const koErrFallbackRes = await importCustomLanguageJsonOrCsv(
+        'ko',
+        koDictCsv,
+        'dictionary',
+        'ko-err.csv',
+        { sourceTag: 'manual', workerStartupTimeoutMs: 500 }
+      );
+      assert.equal(terminatedErrWorker, true);
+      assert.equal(koErrFallbackRes.executionThread, 'main-thread');
+      assert.equal(getImportWorkerStatus().unavailable, true);
+
+      // 11c. Worker hangs AFTER sending ready -> 60s import no-progress watchdog triggers named error
+      resetImportWorkerStatusForTest();
+      let terminatedPostReadyWorker = false;
+      (globalThis as any).Worker = class ReadyThenStallWorker {
+        onmessage: ((ev: any) => void) | null = null;
+        onerror: ((ev: any) => void) | null = null;
+        constructor() {
+          setTimeout(() => this.onmessage?.({ data: { type: 'ready' } }), 5);
+        }
+        postMessage() {
+          // Never completes or sends progress
+        }
+        terminate() {
+          terminatedPostReadyWorker = true;
+        }
+      };
+      const stalledImportRes = await downloadHostedLanguageFiles(koLang, koManifest, manifestUrl, {
+        timeouts: {
+          workerStartupTimeoutMs: 500,
+          importNoProgressTimeoutMs: 45,
+        },
+      });
+      assert.equal(terminatedPostReadyWorker, true);
+      assert.equal(stalledImportRes.failedFiles.length, 1);
+      assert.equal(
+        stalledImportRes.failedFiles[0].error,
+        'Korean: dictionary (common words) stopped while importing'
+      );
+    } finally {
+      (globalThis as any).Worker = origWorker;
+      resetImportWorkerStatusForTest();
+    }
+
+    await removeHostedLanguagePack('ko', { includeManual: true });
+
+    // 12. Network 30s no-progress watchdog & testHostedLanguageFiles + diagnostics
+    resetHostedFileDiagnosticsForTest();
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === koDictUrl) {
+          const stalledStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('word,reading,meaning\n'));
+              // Never closes or sends more chunks
+            },
+          });
+          return new Response(stalledStream, {
+            status: 200,
+            headers: { 'content-length': String(koDictCsv.byteLength) },
+          });
+        }
+        return prevFetch(input);
+      }) as typeof fetch;
+
+      const netStallRes = await downloadHostedLanguageFiles(koLang, koManifest, manifestUrl, {
+        timeouts: {
+          networkNoProgressTimeoutMs: 45,
+          networkTotalTimeoutMs: 2000,
+        },
+      });
+      assert.equal(netStallRes.failedFiles.length, 1);
+      assert.equal(
+        netStallRes.failedFiles[0].error,
+        'Korean: dictionary (common words) stopped while downloading'
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // 13. testHostedLanguageFiles verifies files without importing anything into IndexedDB
+    resetHostedFileDiagnosticsForTest();
+    const koEntriesBeforeTest = await db.jmdictEntries.where('languageCode').equals('ko').count();
+    assert.equal(koEntriesBeforeTest, 0);
+    const testResults = await testHostedLanguageFiles(koLang, manifestUrl);
+    assert.equal(testResults.length, 1);
+    assert.equal(testResults[0].ok, true);
+    assert.equal(testResults[0].httpStatus, 200);
+    assert.equal(testResults[0].actualBytes, koDictCsv.byteLength);
+    assert.equal(testResults[0].actualSha256, sha256Of(koDictCsv));
+    const koEntriesAfterTest = await db.jmdictEntries.where('languageCode').equals('ko').count();
+    assert.equal(koEntriesAfterTest, 0, 'testHostedLanguageFiles must NOT import into IndexedDB');
+
+    const diags = getHostedFileDiagnostics();
+    const koDiag = diags['ko:ko-dict-common'];
+    assert.ok(koDiag);
+    assert.equal(koDiag.lastStatus, 'ok');
+    assert.equal(koDiag.httpStatus, 200);
+    assert.equal(koDiag.bytesReceived, koDictCsv.byteLength);
+    assert.equal(koDiag.expectedBytes, koDictCsv.byteLength);
+    assert.equal(koDiag.computedSha256, sha256Of(koDictCsv));
+    assert.equal(typeof koDiag.phaseSeconds.downloading, 'number');
+    assert.equal(typeof koDiag.phaseSeconds.checking, 'number');
   } finally {
     globalThis.fetch = originalFetch;
   }

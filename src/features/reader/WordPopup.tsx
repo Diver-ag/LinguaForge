@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { packSupportsRuby, type DictionaryEntry, type LanguagePack, type Token, type KanjiDetail } from '../../core/languagePack';
-import { lookupFrequencyRank, type CardType, type ClozeData, type WordStatusType } from '../../db/db';
+import { getImports, hasOfficialLevelList, lookupFrequencyRank, type CardType, type ClozeData, type ImportRecord, type WordStatusType } from '../../db/db';
+import { normalizeLookupKey } from '../../core/textNormalize';
 import {
   addCardsForWord,
   findDuplicateCard,
@@ -21,13 +22,18 @@ import {
   Layers,
   GitFork,
   Pin,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { FuriganaText } from '../../ui/FuriganaText';
 import { deriveBandFromRank, deriveFrequencyInfo } from '../../packs/japanese/jmdictFrequency';
 import { getKanjiDetailsForWord, getHardestKanjiLevel, hasInstalledKanjiData } from '../../packs/japanese/kanjiLookup';
 import { isSpeechSynthesisSupported, speakWithReliability } from '../../core/speech';
-import { getStudySettings } from '../../core/studySettings';
+import { getDeveloperSettings, getStudySettings } from '../../core/studySettings';
 import { explainJapaneseInflection, getJapaneseComponentMeaning } from '../../packs/japanese/deinflector';
+import { romanizeKorean } from '../../core/koreanRomanization';
+import { formatPinyinReading, splitMeaningsForDisplay } from '../../core/pinyinUtils';
+import { buildKoreanRomanizationSegments, buildMandarinPinyinSegments } from '../../packs/multilingualPack';
 
 // Maps JMdict / UniDic / MeCab POS abbreviations to user-friendly names
 const POS_EXPANSION_MAP: Record<string, string> = {
@@ -119,6 +125,54 @@ function formatPartOfSpeech(rawPos?: string): string {
   return clean.join(', ');
 }
 
+function formatShortMeaningSnippet(meanings: string[]): string {
+  const first = (meanings[0] || '').split(';')[0].trim();
+  if (!first) return '';
+  const words = first.split(/\s+/).filter(Boolean);
+  const picked: string[] = [];
+  let charCount = 0;
+  for (const w of words) {
+    if (picked.length >= 4 || (picked.length >= 2 && charCount + w.length + 1 > 24)) {
+      return `${picked.join(' ')}…`;
+    }
+    picked.push(w);
+    charCount += (charCount > 0 ? 1 : 0) + w.length;
+  }
+  return picked.join(' ');
+}
+
+export function formatEntryChipLabel(
+  ent: DictionaryEntry,
+  tokenSurface: string,
+  packId: string,
+  allSameWord: boolean
+): string {
+  const rawPos = formatPartOfSpeech(ent.partsOfSpeech?.join(', ')) || ent.partsOfSpeech?.join(', ') || '';
+  const compactPos = rawPos.split(',')[0].trim().toLowerCase();
+  const shortMeaning = formatShortMeaningSnippet(ent.meanings || []);
+
+  if (ent.isStemmerFallback) {
+    const parts = [ent.word, 'possible'];
+    if (compactPos) parts.push(compactPos);
+    if (shortMeaning) parts.push(shortMeaning);
+    return parts.join(' · ');
+  }
+
+  if (ent.isFormMatch) {
+    const surface = ent.inflectedSurface || ent.conjugatedForm || tokenSurface;
+    if (compactPos) {
+      return `${ent.word} · ${compactPos}, form: ${surface}`;
+    }
+    return `${ent.word} · form: ${surface}`;
+  }
+
+  const descriptor = [compactPos, shortMeaning].filter(Boolean).join(' · ');
+  if (allSameWord) {
+    return descriptor || ent.word;
+  }
+  return descriptor ? `${ent.word} · ${descriptor}` : ent.word;
+}
+
 interface WordPopupProps {
   token: Token;
   entry: DictionaryEntry | null;
@@ -149,7 +203,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   onMouseLeave,
 }) => {
   const navigate = useNavigate();
-  const { wordStatuses, setWordStatus } = useAppStore();
+  const { wordStatuses, setWordStatus, zhPinyinMode, zhToneColors, koRomanizationMode } = useAppStore();
   const [activeTab, setActiveTab] = useState<'meanings' | 'grammar' | 'kanji' | 'examples'>('meanings');
   const [addedFeedback, setAddedFeedback] = useState<{ type: 'added' | 'duplicate' | 'partial'; text: string } | null>(null);
   const [decks, setDecks] = useState<DeckWithCount[]>([]);
@@ -159,12 +213,15 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   const [isAddingCards, setIsAddingCards] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [selectedEntryIndex, setSelectedEntryIndex] = useState(0);
-  const [sourceFilter, setSourceFilter] = useState<'all' | 'words' | 'names' | 'kanji' | 'examples'>('all');
-  const [overrideFormEntry, setOverrideFormEntry] = useState<DictionaryEntry | null>(null);
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'words' | 'names' | 'kanji'>('all');
   const [kanjiDetails, setKanjiDetails] = useState<KanjiDetail[]>([]);
   const [hasInstalledKanji, setHasInstalledKanji] = useState<boolean>(true);
   const [selectedKanjiChar, setSelectedKanjiChar] = useState<string | null>(null);
   const [standaloneFreqRank, setStandaloneFreqRank] = useState<number | undefined>(undefined);
+  const [hasOfficialLevel, setHasOfficialLevel] = useState<boolean>(pack.id === 'ja');
+  const [showDeveloperTools, setShowDeveloperTools] = useState<boolean>(false);
+  const [importsById, setImportsById] = useState<Map<string, ImportRecord>>(new Map());
+  const [isGrammarNotesOpen, setIsGrammarNotesOpen] = useState<boolean>(false);
 
   const grouped = entry?.groupedResults;
   const hasMultipleSources = useMemo(() => {
@@ -173,7 +230,6 @@ export const WordPopup: React.FC<WordPopupProps> = ({
       grouped.words.length > 0,
       grouped.names.length > 0,
       grouped.kanji.length > 0,
-      grouped.examples.length > 0,
     ].filter(Boolean).length;
     return nonEmptyGroups > 1;
   }, [grouped]);
@@ -192,27 +248,67 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   useEffect(() => {
     setSelectedEntryIndex(0);
     setSourceFilter('all');
-    setOverrideFormEntry(null);
+    setIsGrammarNotesOpen(false);
   }, [token.id, entry?.id]);
 
-  const activeEntryData = overrideFormEntry || entriesList[selectedEntryIndex] || entry;
+  // Load Developer Options flag (import attribution is shown ONLY when developer options are enabled)
+  useEffect(() => {
+    let cancelled = false;
+    getDeveloperSettings()
+      .then(async (dev) => {
+        if (cancelled) return;
+        const enabled = Boolean(dev?.showDeveloperTools);
+        setShowDeveloperTools(enabled);
+        if (enabled) {
+          const allImports = await getImports();
+          if (!cancelled) {
+            const map = new Map<string, ImportRecord>();
+            for (const imp of allImports) {
+              map.set(imp.importId, imp);
+            }
+            setImportsById(map);
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setShowDeveloperTools(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeEntryData = entriesList[selectedEntryIndex] || entry;
+
+  const isCaseEnding = Boolean(
+    activeEntryData?.partsOfSpeech?.includes('Case ending') ||
+      entry?.partsOfSpeech?.includes('Case ending') ||
+      token.partOfSpeech === 'Case ending' ||
+      activeEntryData?.id?.startsWith('tr-case-')
+  );
+
+  const devImportSources = useMemo(() => {
+    if (isCaseEnding || !showDeveloperTools || !activeEntryData) return [];
+    const ids = activeEntryData.importIds || [];
+    if (ids.length > 0) {
+      return ids.map((id) => {
+        const rec = importsById.get(id);
+        return rec ? `${rec.fileName} (${rec.kind})` : id;
+      });
+    }
+    if (activeEntryData.isSampleFallback) {
+      return ['Built-in starter lexicon'];
+    }
+    return [];
+  }, [isCaseEnding, showDeveloperTools, activeEntryData, importsById]);
 
   // Lemma is dictionary form (baseForm) first, fallback to surface
-  const lemma = activeEntryData?.word || entry?.word || token.baseForm || token.surface;
+  const lemma =
+    activeEntryData?.word ||
+    entry?.word ||
+    (token.isProperNoun ? token.surface : token.baseForm) ||
+    token.surface;
   const currentStatus = wordStatuses[lemma] || wordStatuses[token.surface] || 'new';
-
-  const handleInspectFormLemma = async (targetLemma: string, preloaded?: DictionaryEntry) => {
-    if (preloaded) {
-      setOverrideFormEntry(preloaded);
-      return;
-    }
-    try {
-      const looked = await pack.lookup(targetLemma, targetLemma);
-      if (looked) setOverrideFormEntry(looked);
-    } catch {
-      // Ignore lookup failure
-    }
-  };
 
   const supportsRuby = packSupportsRuby(pack);
 
@@ -252,6 +348,13 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   );
 
   const meanings = activeEntryData?.meanings || entry?.meanings || [];
+  const {
+    definitions: definitionMeanings,
+    measureWords: measureWordLines,
+    grammarExplanations: grammarExplanationLines,
+  } = useMemo(() => {
+    return splitMeaningsForDisplay(meanings, pack.id, zhPinyinMode);
+  }, [pack.id, meanings, zhPinyinMode]);
   const allPosTags =
     activeEntryData?.partsOfSpeech ||
     entry?.partsOfSpeech ||
@@ -259,13 +362,42 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   const isGrammarParticle = allPosTags.includes('Grammar Particle');
   const isCopula = allPosTags.includes('Copula');
   const isProtectedGrammar = isGrammarParticle || isCopula;
+  // Only show CEFR/HSK/TOPIK level pills for non-Japanese languages if an official level list is installed
+  // OR if the imported dictionary entry itself has a non-empty level column (e.g. "HSK 2", "HSK 7-9").
+  useEffect(() => {
+    if (pack.id === 'ja') {
+      setHasOfficialLevel(true);
+      return;
+    }
+    setHasOfficialLevel(false);
+    let cancelled = false;
+    hasOfficialLevelList(pack.id)
+      .then((has) => {
+        if (!cancelled) setHasOfficialLevel(has);
+      })
+      .catch(() => {
+        if (!cancelled) setHasOfficialLevel(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pack.id]);
+
   const rawPos =
     activeEntryData?.partsOfSpeech?.join(', ') ||
     entry?.partsOfSpeech?.join(', ') ||
     token.partOfSpeech ||
     '';
   const pos = isProtectedGrammar ? '' : formatPartOfSpeech(rawPos);
-  const level = activeEntryData?.level || entry?.level || token.level;
+  const entryObjForLevel = activeEntryData || entry;
+  const isImportedForLevel = Boolean(entryObjForLevel && !entryObjForLevel.isSampleFallback);
+  const rawLevel = isImportedForLevel
+    ? entryObjForLevel?.level
+    : entryObjForLevel?.level || token.level;
+  const level =
+    pack.id === 'ja' || hasOfficialLevel || (isImportedForLevel && Boolean(rawLevel && rawLevel.trim()))
+      ? rawLevel?.trim() || undefined
+      : undefined;
   // Fallback lookup in standalone frequencyEntries table when dictionary entry has no embedded rank
   useEffect(() => {
     const directRank =
@@ -321,7 +453,10 @@ export const WordPopup: React.FC<WordPopupProps> = ({
     ? priorityBadge || (freqInfo.priorityBadge !== 'Uncommon' ? freqInfo.priorityBadge : undefined)
     : undefined;
   const kanjiList = entry?.kanjiBreakdown || [];
-  const examples = entry?.examples || [];
+  const examples =
+    (activeEntryData?.examples && activeEntryData.examples.length > 0
+      ? activeEntryData.examples
+      : entry?.examples) || [];
   const isSampleFallback = activeEntryData?.isSampleFallback ?? entry?.isSampleFallback ?? true;
 
   const hasWordJlptLevel = Boolean(level && /^N[1-5]$/i.test(level));
@@ -329,7 +464,17 @@ export const WordPopup: React.FC<WordPopupProps> = ({
     return getHardestKanjiLevel(kanjiDetails);
   }, [kanjiDetails]);
 
+  const isStemmerFallback = Boolean(activeEntryData?.isStemmerFallback);
+  const removedEndingsText = useMemo(() => {
+    const via = activeEntryData?.removedEndings || [];
+    if (via.length === 0) return '';
+    return via
+      .map((v) => (v === 'irregular' || v.startsWith('-') || v.startsWith("'") ? v : `-${v}`))
+      .join(', ');
+  }, [activeEntryData?.removedEndings]);
+
   const components = useMemo(() => {
+    if (isStemmerFallback) return [];
     if (token.components && token.components.length > 1) return token.components;
     if (activeEntryData?.grammarComponents && activeEntryData.grammarComponents.length > 1) {
       return activeEntryData.grammarComponents;
@@ -338,7 +483,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
       return entry.grammarComponents;
     }
     return token.components || entry?.grammarComponents || [];
-  }, [token.components, activeEntryData?.grammarComponents, entry?.grammarComponents]);
+  }, [isStemmerFallback, token.components, activeEntryData?.grammarComponents, entry?.grammarComponents]);
 
   const hasGrammarBreakdown = components.length > 1;
   const [componentLookups, setComponentLookups] = useState<Record<string, string>>({});
@@ -385,51 +530,114 @@ export const WordPopup: React.FC<WordPopupProps> = ({
     };
   }, [hasGrammarBreakdown, components, meanings, pack]);
 
+  const surfaceChipText =
+    activeEntryData?.inflectedSurface || activeEntryData?.conjugatedForm || token.surface;
+  const isSurfaceDifferent = Boolean(
+    activeEntryData?.inflectedSurface ||
+      activeEntryData?.conjugatedForm ||
+      normalizeLookupKey(token.surface, pack.id) !== normalizeLookupKey(lemma, pack.id)
+  );
+
   const grammarInfo = useMemo(() => {
-    const isInflected = token.surface.toLowerCase() !== lemma.toLowerCase();
+    const surfaceText = surfaceChipText;
+    const isInflected = isSurfaceDifferent;
     let suffix = activeEntryData?.grammarSuffix || entry?.grammarSuffix || token.grammarSuffix;
     let meaning = activeEntryData?.grammarMeaning || entry?.grammarMeaning || token.grammarMeaning;
 
     if (isInflected && pack.id === 'ja' && (!suffix || !meaning)) {
-      const jaExp = explainJapaneseInflection(token.surface, lemma);
+      const jaExp = explainJapaneseInflection(surfaceText, lemma);
       if (!suffix && jaExp.grammarSuffix) suffix = jaExp.grammarSuffix;
       if (!meaning && jaExp.grammarMeaning) meaning = jaExp.grammarMeaning;
     }
 
     if (isInflected && !suffix) {
       let prefixLen = 0;
-      const maxP = Math.min(token.surface.length, lemma.length);
-      while (prefixLen < maxP && token.surface[prefixLen].toLowerCase() === lemma[prefixLen].toLowerCase()) {
+      const maxP = Math.min(surfaceText.length, lemma.length);
+      while (
+        prefixLen < maxP &&
+        surfaceText[prefixLen].toLowerCase() === lemma[prefixLen].toLowerCase()
+      ) {
         prefixLen++;
       }
-      const rem = token.surface.slice(prefixLen);
+      const rem = surfaceText.slice(prefixLen);
       if (rem) suffix = `-${rem}`;
     }
+
+    const steps =
+      activeEntryData?.grammarSteps || entry?.grammarSteps || token.grammarSteps || [];
+    const isParticleOnly =
+      pack.id === 'ko' &&
+      ((steps.length > 0 && steps.every((s) => s.kind === 'particle')) ||
+        (components.length > 1 && components.slice(1).every((c) => c.pos === 'Particle')));
 
     return {
       isInflected,
       suffix,
       meaning,
+      isParticleOnly,
     };
   }, [
-    token.surface,
+    surfaceChipText,
+    isSurfaceDifferent,
     token.grammarSuffix,
     token.grammarMeaning,
+    token.grammarSteps,
     lemma,
     pack.id,
     activeEntryData?.grammarSuffix,
     activeEntryData?.grammarMeaning,
+    activeEntryData?.grammarSteps,
     entry?.grammarSuffix,
     entry?.grammarMeaning,
+    entry?.grammarSteps,
+    components,
   ]);
 
+  const koRomanizedLemma = useMemo(() => {
+    if (pack.id !== 'ko' || koRomanizationMode !== 'rr') return '';
+    return romanizeKorean(lemma);
+  }, [pack.id, koRomanizationMode, lemma]);
+
+  const koSegmentsForLemma = useMemo(() => {
+    if (pack.id !== 'ko' || koRomanizationMode !== 'rr') return undefined;
+    const segs = buildKoreanRomanizationSegments(lemma);
+    return segs.some((s) => Boolean(s.ruby)) ? segs : undefined;
+  }, [pack.id, koRomanizationMode, lemma]);
+
+  const zhSegmentsForLemma = useMemo(() => {
+    if (pack.id !== 'zh') return undefined;
+    const fmtMode = zhPinyinMode === 'off' ? 'marks' : zhPinyinMode;
+    const sameWord = normalizeLookupKey(token.surface, 'zh') === normalizeLookupKey(lemma, 'zh');
+    const dictReading = validReadings[0] || (sameWord ? token.reading : undefined);
+    const baseSegs =
+      sameWord && token.furiganaSegments && token.furiganaSegments.length > 0 && !validReadings[0]
+        ? token.furiganaSegments
+        : buildMandarinPinyinSegments(lemma, dictReading).furiganaSegments;
+    if (!baseSegs || baseSegs.length === 0) return undefined;
+    return baseSegs.map((seg) =>
+      seg.ruby ? { ...seg, ruby: formatPinyinReading(seg.ruby, fmtMode) } : seg
+    );
+  }, [pack.id, zhPinyinMode, token.surface, token.reading, token.furiganaSegments, lemma, validReadings]);
+
+  const showBottomReadingLine =
+    pack.id !== 'zh' && pack.id !== 'ko' && validReadings.length > 0;
+
   const validReadingPrimary =
-    validReadings[0] ||
-    (token.reading &&
-    token.reading !== token.surface &&
-    !/[\u4e00-\u9faf\u3400-\u4dbf々〆〇]/.test(token.reading)
-      ? token.reading
-      : '');
+    pack.id === 'ko'
+      ? koRomanizedLemma || validReadings[0] || ''
+      : pack.id === 'zh'
+      ? formatPinyinReading(
+          validReadings[0] ||
+            (token.reading && token.reading !== token.surface ? token.reading : '') ||
+            buildMandarinPinyinSegments(lemma).reading,
+          zhPinyinMode === 'off' ? 'marks' : zhPinyinMode
+        )
+      : validReadings[0] ||
+        (token.reading &&
+        token.reading !== token.surface &&
+        !/[\u4e00-\u9faf\u3400-\u4dbf々〆〇]/.test(token.reading)
+          ? token.reading
+          : '');
 
   // Load decks for active language
   useEffect(() => {
@@ -624,15 +832,28 @@ export const WordPopup: React.FC<WordPopupProps> = ({
         <div className="flex items-start justify-between gap-3">
           <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              {/* Primary Dictionary Form (base lemma) with optional Ruby Furigana / Pinyin */}
+              {/* Primary Dictionary Form (base lemma) with optional Ruby Furigana / Pinyin / Romanization */}
               <div className="text-2xl font-bold font-sans text-indigo-900 dark:text-indigo-200">
-                {supportsRuby && token.surface === lemma && token.furiganaSegments && token.furiganaSegments.length > 0 ? (
+                {pack.id === 'zh' && zhSegmentsForLemma ? (
+                  <FuriganaText
+                    segments={zhSegmentsForLemma}
+                    furiganaMode={zhPinyinMode === 'off' ? 'never' : 'always'}
+                    zhToneColors={zhToneColors}
+                    rtClassName="text-xs font-semibold text-indigo-600 dark:text-indigo-400"
+                  />
+                ) : pack.id === 'ko' && koSegmentsForLemma ? (
+                  <FuriganaText
+                    segments={koSegmentsForLemma}
+                    furiganaMode="always"
+                    rtClassName="text-xs font-semibold text-indigo-600 dark:text-indigo-400"
+                  />
+                ) : pack.id !== 'ko' && pack.id !== 'zh' && supportsRuby && normalizeLookupKey(token.surface, pack.id) === normalizeLookupKey(lemma, pack.id) && token.furiganaSegments && token.furiganaSegments.length > 0 ? (
                   <FuriganaText
                     segments={token.furiganaSegments}
                     furiganaMode="always"
                     rtClassName="text-xs font-semibold text-indigo-600 dark:text-indigo-400"
                   />
-                ) : supportsRuby && validReadings[0] ? (
+                ) : pack.id !== 'ko' && pack.id !== 'zh' && supportsRuby && validReadings[0] ? (
                   <FuriganaText
                     text={lemma}
                     reading={validReadings[0]}
@@ -644,7 +865,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                 )}
               </div>
 
-              {validReadings.length === 0 && ttsSupported && (
+              {!showBottomReadingLine && ttsSupported && (
                 <button
                   onClick={() => handleSpeak(token.surface || lemma)}
                   title="Pronounce with native voice"
@@ -662,14 +883,32 @@ export const WordPopup: React.FC<WordPopupProps> = ({
               )}
 
               {/* Subtle badge when surface in text is a conjugated/inflected form */}
-              {token.surface !== lemma && (
-                <span className="text-[11px] px-2 py-0.5 rounded-md font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-950/80 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                  Conjugated form of <strong className="font-bold">{lemma}</strong>{' '}
-                  {grammarInfo.meaning && (
-                    <span className="font-semibold">· {grammarInfo.meaning} </span>
-                  )}
-                  <span className="opacity-75">(surface: {token.surface})</span>
-                </span>
+              {pack.id === 'ja' ? (
+                token.surface !== lemma && definitionMeanings.length > 0 && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-md font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-950/80 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                    Conjugated form of <strong className="font-bold">{lemma}</strong>{' '}
+                    {grammarInfo.meaning && (
+                      <span className="font-semibold">· {grammarInfo.meaning} </span>
+                    )}
+                    <span className="opacity-75">(surface: {token.surface})</span>
+                  </span>
+                )
+              ) : (
+                isSurfaceDifferent && (
+                  <>
+                    <span className="text-[11px] px-2 py-0.5 rounded-md font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-950/80 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                      in text: <strong className="font-bold">{surfaceChipText}</strong>
+                      {!isStemmerFallback && grammarInfo.meaning && (
+                        <span className="font-semibold"> · {grammarInfo.meaning}</span>
+                      )}
+                    </span>
+                    {isStemmerFallback && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-md font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                        possible
+                      </span>
+                    )}
+                  </>
+                )
               )}
 
               {/* Status pill */}
@@ -704,11 +943,15 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                 >
                   {level.trim().toUpperCase()}
                 </span>
-              ) : (
+              ) : !isCaseEnding ? (
                 <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
-                  No level
+                  {pack.id === 'ja'
+                    ? 'No level'
+                    : hasOfficialLevel
+                    ? `Not in ${pack.levelSystem.name} list`
+                    : 'No level list'}
                 </span>
-              )}
+              ) : null}
 
               {/* Frequency Band & Rank or "No frequency data" */}
               {hasFrequencyData ? (
@@ -737,15 +980,15 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                     </span>
                   )}
                 </>
-              ) : (
+              ) : !isCaseEnding ? (
                 <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
                   No frequency data
                 </span>
-              )}
+              ) : null}
             </div>
 
-            {/* Reading line: only rendered if a valid non-repeating reading is available */}
-            {validReadings.length > 0 && (
+            {/* Reading line: only rendered for Japanese / Latin-script languages; Mandarin & Korean show reading once above headword */}
+            {showBottomReadingLine && (
               <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 flex items-center gap-2 pt-0.5">
                 <span>{validReadings.join(' • ')}</span>
                 <button
@@ -872,18 +1115,6 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                     Kanji ({grouped.kanji.length})
                   </button>
                 )}
-                {grouped.examples.length > 0 && (
-                  <button
-                    onClick={() => { setSourceFilter('examples'); setSelectedEntryIndex(0); }}
-                    className={`text-[10px] px-2 py-0.5 rounded-full font-bold transition ${
-                      sourceFilter === 'examples'
-                        ? 'bg-purple-600 text-white'
-                        : 'bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 hover:bg-purple-100'
-                    }`}
-                  >
-                    Examples ({grouped.examples.length})
-                  </button>
-                )}
               </div>
             )}
 
@@ -891,34 +1122,53 @@ export const WordPopup: React.FC<WordPopupProps> = ({
             {entriesList.length > 1 && (
               <div className="flex items-center gap-1.5 pt-1.5 mt-1 border-t border-slate-200/50 dark:border-slate-800/60 flex-wrap">
                 <span className="text-[10px] font-bold text-slate-400">Entries ({entriesList.length}):</span>
-                {entriesList.map((ent, idx) => (
-                  <button
-                    key={ent.id || idx}
-                    onClick={() => setSelectedEntryIndex(idx)}
-                    className={`text-[10px] px-2 py-0.5 rounded-md font-bold transition flex items-center gap-1 ${
-                      selectedEntryIndex === idx
-                        ? 'bg-indigo-600 text-white shadow-xs'
-                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
-                    }`}
-                  >
-                    {ent.sourceKind && ent.sourceKind !== 'dictionary' && (
-                      <span className={`text-[9px] uppercase px-1 rounded font-semibold ${
-                        ent.sourceKind === 'names'
-                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                          : ent.sourceKind === 'kanji'
-                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                          : 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300'
-                      }`}>
-                        {ent.sourceKind === 'names' ? 'Name' : ent.sourceKind}
-                      </span>
-                    )}
-                    <span>#{idx + 1}</span>
-                    <span>{ent.word}</span>
-                    {ent.readings[0] && ent.readings[0] !== ent.word && (
-                      <span className="opacity-75 font-normal">({ent.readings[0]})</span>
-                    )}
-                  </button>
-                ))}
+                {(() => {
+                  const firstNorm = normalizeLookupKey(entriesList[0]?.word || '', pack.id);
+                  const allSameWord =
+                    pack.id !== 'ja' &&
+                    entriesList.every((e) => normalizeLookupKey(e.word, pack.id) === firstNorm);
+                  return entriesList.map((ent, idx) => (
+                    <button
+                      key={ent.id || idx}
+                      onClick={() => setSelectedEntryIndex(idx)}
+                      title={
+                        pack.id !== 'ja'
+                          ? `${ent.word}${ent.meanings[0] ? ` — ${ent.meanings[0]}` : ''}`
+                          : undefined
+                      }
+                      className={`text-[10px] px-2 py-0.5 rounded-md font-bold transition flex items-center gap-1 max-w-full ${
+                        selectedEntryIndex === idx
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {pack.id === 'ja' ? (
+                        <>
+                          {ent.sourceKind && ent.sourceKind !== 'dictionary' && (
+                            <span className={`text-[9px] uppercase px-1 rounded font-semibold ${
+                              ent.sourceKind === 'names'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                : ent.sourceKind === 'kanji'
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                                : 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300'
+                            }`}>
+                              {ent.sourceKind === 'names' ? 'Name' : ent.sourceKind}
+                            </span>
+                          )}
+                          <span>#{idx + 1}</span>
+                          <span>{ent.word}</span>
+                          {ent.readings[0] && ent.readings[0] !== ent.word && (
+                            <span className="opacity-75 font-normal">({ent.readings[0]})</span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="truncate">
+                          {formatEntryChipLabel(ent, token.surface, pack.id, allSameWord)}
+                        </span>
+                      )}
+                    </button>
+                  ));
+                })()}
               </div>
             )}
           </div>
@@ -940,17 +1190,26 @@ export const WordPopup: React.FC<WordPopupProps> = ({
         </div>
 
         {/* Part of speech & Conjugation / Grammar Explanation sub-header */}
-        {(pos || grammarInfo.isInflected || Boolean(grammarInfo.meaning) || token.conjugatedForm || (!isPinned && activeEntryData?.formOf && activeEntryData.formOf.length > 0)) && (
+        {(pos || grammarInfo.isInflected || Boolean(grammarInfo.meaning) || token.conjugatedForm || isStemmerFallback) && (
           <div className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-medium flex items-center gap-2 flex-wrap">
             {pos && (
               <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 font-semibold text-[11px]">
                 {pos}
               </span>
             )}
-            {isPinned && (grammarInfo.isInflected || Boolean(grammarInfo.meaning) || token.conjugatedForm) && (
+            {isPinned && isStemmerFallback && (
+              <span className="text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 px-2 py-0.5 rounded text-[11px] font-medium">
+                {removedEndingsText
+                  ? `Removed endings: ${removedEndingsText} (approximate)`
+                  : 'Possible stem match (approximate)'}
+              </span>
+            )}
+            {isPinned && !isStemmerFallback && (grammarInfo.isInflected || Boolean(grammarInfo.meaning) || token.conjugatedForm) && (
               <span className="text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/70 dark:border-indigo-800/60 px-2 py-0.5 rounded text-[11px] font-semibold">
                 {!grammarInfo.isInflected && grammarInfo.meaning
                   ? grammarInfo.meaning
+                  : grammarInfo.isParticleOnly && grammarInfo.suffix
+                  ? `Particle (${grammarInfo.suffix})${grammarInfo.meaning ? `: ${grammarInfo.meaning}` : ''}`
                   : grammarInfo.suffix
                   ? `Conjugated (${grammarInfo.suffix})${grammarInfo.meaning ? ` · ${grammarInfo.meaning}` : ''}`
                   : grammarInfo.meaning
@@ -962,7 +1221,14 @@ export const WordPopup: React.FC<WordPopupProps> = ({
         )}
 
         {/* Compact Hover Grammar Line (shown on hover tooltips before pinning) */}
-        {!isPinned && (grammarInfo.isInflected || Boolean(grammarInfo.meaning) || (activeEntryData?.formOf && activeEntryData.formOf.length > 0)) && (
+        {!isPinned && isStemmerFallback && (
+          <div className="mt-1.5 px-2.5 py-1 rounded-lg bg-slate-100/90 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80 text-[11px] text-slate-600 dark:text-slate-300 font-medium">
+            {removedEndingsText
+              ? `Removed endings: ${removedEndingsText} (approximate)`
+              : 'Possible stem match (approximate)'}
+          </div>
+        )}
+        {!isPinned && !isStemmerFallback && (grammarInfo.isInflected || Boolean(grammarInfo.meaning)) && (
           <div className="mt-1.5 px-2.5 py-1 rounded-lg bg-indigo-50/90 dark:bg-indigo-950/70 border border-indigo-200/80 dark:border-indigo-800/70 text-[11px] text-indigo-900 dark:text-indigo-200 font-medium">
             {grammarInfo.isInflected ? (
               <span>
@@ -974,24 +1240,15 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                 ) : (
                   <>
                     <strong className="font-semibold">
-                      Conjugated{grammarInfo.suffix ? ` (${grammarInfo.suffix})` : ''}:
+                      {grammarInfo.isParticleOnly ? 'Particle' : 'Conjugated'}
+                      {grammarInfo.suffix ? ` (${grammarInfo.suffix})` : ''}:
                     </strong>{' '}
                     {grammarInfo.meaning || 'inflected form'}
                   </>
                 )}
               </span>
-            ) : grammarInfo.meaning ? (
-              <span>{grammarInfo.meaning}</span>
             ) : (
-              activeEntryData?.formOf &&
-              activeEntryData.formOf[0] && (
-                <span>
-                  <strong className="font-semibold">Form of {activeEntryData.formOf[0].lemma}</strong>
-                  {activeEntryData.formOf[0].grammarMeaning
-                    ? ` · ${activeEntryData.formOf[0].grammarMeaning}`
-                    : ''}
-                </span>
-              )
+              <span>{grammarInfo.meaning}</span>
             )}
           </div>
         )}
@@ -1008,7 +1265,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
           }`}
         >
           <BookOpen className="w-3.5 h-3.5" />
-          Definition ({meanings.length})
+          Definition ({definitionMeanings.length})
         </button>
 
         {hasGrammarBreakdown && (
@@ -1058,58 +1315,88 @@ export const WordPopup: React.FC<WordPopupProps> = ({
       <div className="p-4 max-h-56 overflow-y-auto space-y-3 text-sm select-text">
         {activeTab === 'meanings' && (
           <div>
-            {overrideFormEntry && entry && (
-              <div className="mb-2">
-                <button
-                  type="button"
-                  onClick={() => setOverrideFormEntry(null)}
-                  className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                >
-                  ← Back to {entry.word}
-                </button>
-              </div>
-            )}
-
-            {meanings.length > 0 ? (
+            {definitionMeanings.length > 0 ? (
               <ol className="space-y-1.5 list-decimal list-inside text-slate-700 dark:text-slate-200 text-xs sm:text-sm">
-                {meanings.map((m, idx) => (
+                {definitionMeanings.map((m, idx) => (
                   <li key={idx} className="leading-relaxed">
                     <span>{m}</span>
                   </li>
                 ))}
               </ol>
-            ) : (
-              <div className="py-3 text-center text-slate-500 dark:text-slate-400 text-xs">
-                No offline definitions found for "{lemma}". You can mark it or lookup online.
+            ) : measureWordLines.length === 0 && grammarExplanationLines.length === 0 ? (
+              <div className="space-y-3">
+                <div className="py-3 px-2 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/70 text-center space-y-2">
+                  <p className="text-slate-700 dark:text-slate-200 text-xs font-medium">
+                    {pack.id === 'tr' && token.isProperNoun
+                      ? 'No definition found (proper noun?)'
+                      : pack.id === 'ja'
+                      ? `No definition found for ${lemma}. Import a Japanese dictionary in Packs.`
+                      : `No definition found for ${lemma}. Import a ${pack.name} dictionary in Packs.`}
+                  </p>
+                  {!(pack.id === 'tr' && token.isProperNoun) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        navigate('/packs');
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition shadow-xs"
+                    >
+                      Open Packs
+                    </button>
+                  )}
+                </div>
+                {examples.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                      Examples ({examples.length})
+                    </div>
+                    {examples.slice(0, 5).map((ex, idx) => (
+                      <div
+                        key={idx}
+                        className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 text-xs space-y-0.5"
+                      >
+                        <p className="font-medium text-slate-900 dark:text-slate-100">{ex.original}</p>
+                        {ex.reading && <p className="text-[11px] text-indigo-500 dark:text-indigo-400">{ex.reading}</p>}
+                        {ex.translation && <p className="text-slate-500 dark:text-slate-400">{ex.translation}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            {measureWordLines.length > 0 && (
+              <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">Measure word: </span>
+                <span>{measureWordLines.join(', ')}</span>
               </div>
             )}
 
-            {!overrideFormEntry && activeEntryData?.formOf && activeEntryData.formOf.length > 0 && (
-              <div className="mt-2.5 p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 text-xs space-y-1">
-                {activeEntryData.formOf.map((f) => (
-                  <div key={f.lemma} className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-amber-900 dark:text-amber-200">
-                      Form of{' '}
-                      <button
-                        type="button"
-                        onClick={() => handleInspectFormLemma(f.lemma, f.entry)}
-                        className="font-bold underline text-indigo-700 dark:text-indigo-300 hover:text-indigo-900 dark:hover:text-indigo-100 cursor-pointer"
-                      >
-                        {f.lemma}
-                      </button>
-                      {f.grammarMeaning && (
-                        <span className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
-                          {' '}· {f.grammarMeaning}
-                        </span>
-                      )}
-                    </span>
-                    {f.entry?.meanings?.[0] && (
-                      <span className="text-[11px] text-slate-600 dark:text-slate-400 truncate max-w-[180px]">
-                        {f.entry.meanings[0]}
-                      </span>
+            {grammarExplanationLines.length > 0 && (
+              <div className="mt-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setIsGrammarNotesOpen((prev) => !prev)}
+                  aria-expanded={isGrammarNotesOpen}
+                  className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100/70 dark:hover:bg-slate-800/70 rounded-lg transition"
+                >
+                  <span className="flex items-center gap-1.5">
+                    {isGrammarNotesOpen ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
                     )}
+                    <span>Grammar notes ({grammarExplanationLines.length})</span>
+                  </span>
+                </button>
+                {isGrammarNotesOpen && (
+                  <div className="px-2.5 pb-2 pt-1 space-y-1.5 text-slate-600 dark:text-slate-300 leading-relaxed border-t border-slate-200/70 dark:border-slate-700/70">
+                    {grammarExplanationLines.map((note, idx) => (
+                      <p key={idx}>{note}</p>
+                    ))}
                   </div>
-                ))}
+                )}
               </div>
             )}
 
@@ -1123,6 +1410,12 @@ export const WordPopup: React.FC<WordPopupProps> = ({
               <div className="mt-3 p-2 bg-slate-50 dark:bg-slate-800/60 rounded-lg text-xs">
                 <span className="text-slate-400 font-semibold block mb-0.5">Context:</span>
                 <span className="text-slate-600 dark:text-slate-300 italic">"{surroundingSentence}"</span>
+              </div>
+            )}
+            {showDeveloperTools && devImportSources.length > 0 && (
+              <div className="mt-2.5 p-2 rounded-lg bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+                <span className="font-semibold">Import source: </span>
+                <span className="font-mono break-all">{devImportSources.join(', ')}</span>
               </div>
             )}
           </div>
@@ -1388,15 +1681,16 @@ export const WordPopup: React.FC<WordPopupProps> = ({
           </button>
 
           {/* Dictionary Source Indicator */}
-          {isSampleFallback ? (
-            <span className="text-[10px] text-amber-700 dark:text-amber-300 font-semibold bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800">
-              Dictionary: sample only
-            </span>
-          ) : (
-            <span className="text-[10px] text-indigo-700 dark:text-indigo-300 font-semibold bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-800">
-              {pack.id === 'ja' ? 'Dictionary: JMdict' : `Dictionary: ${pack.name} Lexicon`}
-            </span>
-          )}
+          {!isCaseEnding &&
+            (isSampleFallback ? (
+              <span className="text-[10px] text-amber-700 dark:text-amber-300 font-semibold bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 rounded border border-amber-200 dark:border-amber-800">
+                Dictionary: sample only
+              </span>
+            ) : (
+              <span className="text-[10px] text-indigo-700 dark:text-indigo-300 font-semibold bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-800">
+                {pack.id === 'ja' ? 'Dictionary: JMdict' : `Dictionary: ${pack.name} Lexicon`}
+              </span>
+            ))}
         </div>
 
         <button
