@@ -9,6 +9,7 @@ import { getAllLanguagePacks, getLanguagePack } from '../packs/registry';
 import { STARTER_LEXICONS, type StarterLexiconEntry } from '../packs/starterData';
 import { JAPANESE_DICTIONARY_SAMPLE } from '../packs/japanese/dictionaryData';
 import { invalidateMandarinLexiconCache } from '../packs/multilingualPack';
+import { invalidateLanguageLevelStateCache } from './levelSystems';
 import { logEvent } from './eventLogger';
 import {
   PackLoadError,
@@ -536,6 +537,7 @@ export async function installLanguagePack(
   if (languageId === 'zh') {
     invalidateMandarinLexiconCache();
   }
+  invalidateLanguageLevelStateCache(languageId);
 
   const totalDbCount = await db.jmdictEntries
     .where('languageCode')
@@ -611,6 +613,7 @@ export async function removeLanguagePack(
   if (languageId === 'zh') {
     invalidateMandarinLexiconCache();
   }
+  invalidateLanguageLevelStateCache(languageId);
   if (languageId === 'ja' && typeof caches !== 'undefined') {
     try {
       await caches.delete('kuromoji-dict-v1');
@@ -1045,6 +1048,7 @@ export async function importCustomLanguageJsonOrCsv(
   if (languageId === 'zh') {
     invalidateMandarinLexiconCache();
   }
+  invalidateLanguageLevelStateCache(languageId);
   await logEvent('custom_pack_imported', {
     languageId,
     kind,

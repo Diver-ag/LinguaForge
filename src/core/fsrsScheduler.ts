@@ -12,6 +12,7 @@ import {
   type StudySettings,
 } from './studySettings';
 import { invalidateStatsCache } from './statsCache';
+import { resolveLevelsForCards, sanitizeLevelForLanguage } from './levelSystems';
 
 export { Rating, State, type Grade };
 
@@ -646,8 +647,13 @@ export async function buildCustomStudyQueue(
   }
 
   const targetLevel = (params.level || '').trim().toUpperCase();
+  const resolvedLevels = await resolveLevelsForCards(activeCards);
   return activeCards
-    .filter((c) => (c.level || '').trim().toUpperCase() === targetLevel)
+    .filter((c) => {
+      const effectiveLevel =
+        resolvedLevels.get(c.id)?.level ?? sanitizeLevelForLanguage(c.languageId, c.level) ?? '';
+      return effectiveLevel.toUpperCase() === targetLevel;
+    })
     .sort((a, b) => a.createdAt - b.createdAt);
 }
 

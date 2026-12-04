@@ -342,7 +342,9 @@ function transformGeneralWord(
   const level =
     typeof levelRaw === 'string' && levelRaw.trim()
       ? levelRaw.trim()
-      : mapFrequencyRankToLevel(languageCode, frequencyRank);
+      : languageCode === 'ja'
+      ? mapFrequencyRankToLevel(languageCode, frequencyRank)
+      : undefined;
 
   const aliases = Array.isArray(raw.aliases)
     ? raw.aliases.map((v: any) => normalizeExactSpelling(String(v))).filter(Boolean)

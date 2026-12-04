@@ -28,6 +28,13 @@ import { getStudySettings, DEFAULT_STUDY_SETTINGS, type ClozeHintMode } from '..
 import { isSpeechSynthesisSupported } from '../../core/speech';
 import { useAppStore } from '../../store/useAppStore';
 import { ClozeSentenceView } from '../review/HighlightedSentence';
+import {
+  FREQUENCY_LEVEL_DISCLAIMER,
+  formatFrequencyBandDisplay,
+  getLanguageLevelState,
+  sanitizeLevelForLanguage,
+  type LanguageLevelState,
+} from '../../core/levelSystems';
 import type { Grade } from 'ts-fsrs';
 import { X, Tag, Trash2, History, Loader2, Scissors, AlertTriangle, Eye, Headphones } from 'lucide-react';
 
@@ -96,12 +103,27 @@ export const CardEditModal: React.FC<CardEditModalProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [reviewHistory, setReviewHistory] = useState<ReviewLogItem[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [langLevelState, setLangLevelState] = useState<LanguageLevelState | null>(null);
 
   useEffect(() => {
     getStudySettings()
       .then((s) => setClozeHintMode(s.clozeHintMode))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getLanguageLevelState(languageId)
+      .then((st) => {
+        if (!cancelled) setLangLevelState(st);
+      })
+      .catch(() => {
+        if (!cancelled) setLangLevelState(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [languageId]);
 
   useEffect(() => {
     if (!card && !isCreating) {
@@ -174,8 +196,11 @@ export const CardEditModal: React.FC<CardEditModalProps> = ({
       deckId: card.deckId,
       meaning: card.meaning || '',
       partOfSpeech: card.partOfSpeech || '',
-      level: card.level || '',
-      frequencyBand: card.frequencyBand || '',
+      level: sanitizeLevelForLanguage(card.languageId || languageId, card.level) || '',
+      frequencyBand:
+        card.frequencyBand && card.frequencyBand !== 'Uncommon'
+          ? formatFrequencyBandDisplay(card.frequencyBand)
+          : '',
       sentence: existingCloze?.sentence || card.sentence || '',
       sourceDocTitle: card.sourceDocTitle || '',
       tags: [...(card.tags || [])],
@@ -821,14 +846,31 @@ export const CardEditModal: React.FC<CardEditModalProps> = ({
           </label>
 
           <label className="space-y-1">
-            <span className="font-semibold text-[var(--text-secondary)] block">Level</span>
+            <span className="font-semibold text-[var(--text-secondary)] block">
+              Level ({langLevelState?.systemInfo.systemName || pack.levelSystem.name})
+            </span>
             <input
               type="text"
               value={editForm.level}
               onChange={(e) => setEditForm({ ...editForm, level: e.target.value })}
-              placeholder="e.g. N5, A2"
+              placeholder={
+                languageId === 'ja'
+                  ? 'e.g. N5, N3'
+                  : langLevelState?.systemInfo.system.id === 'hsk'
+                  ? 'e.g. HSK 1, HSK 3'
+                  : langLevelState?.systemInfo.system.id === 'cefr'
+                  ? 'e.g. A2, B1'
+                  : langLevelState?.systemInfo.system.id === 'topik'
+                  ? 'e.g. TOPIK 1, TOPIK 2'
+                  : 'e.g. 1–6 (Frequency)'
+              }
               className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] text-[var(--text)]"
             />
+            {langLevelState?.systemInfo.isApproximateFrequency && (
+              <span className="text-[10px] text-[var(--text-muted)] block">
+                {FREQUENCY_LEVEL_DISCLAIMER}
+              </span>
+            )}
           </label>
 
           <label className="space-y-1">

@@ -38,6 +38,15 @@ import { CardEditModal } from '../cards/CardEditModal';
 import { getTodayReviewCount } from '../../core/statsEngine';
 import { DailyGoalRing } from '../../components/DailyGoalRing';
 import {
+  FREQUENCY_LEVEL_DISCLAIMER,
+  formatFrequencyBandDisplay,
+  getLevelBadgePresentation,
+  getLevelSortOrder,
+  resolveLevelsForCards,
+  sanitizeLevelForLanguage,
+  type ResolvedCardLevel,
+} from '../../core/levelSystems';
+import {
   GraduationCap,
   Play,
   RotateCcw,
@@ -112,7 +121,7 @@ function formatDurationMs(ms: number): string {
 
 export const ReviewView: React.FC = () => {
   const navigate = useNavigate();
-  const { activeLanguageId, furiganaMode } = useAppStore();
+  const { activeLanguageId, furiganaMode, showLevelsByLang } = useAppStore();
   const pack = getLanguagePack(activeLanguageId);
 
   // Home state
@@ -120,6 +129,9 @@ export const ReviewView: React.FC = () => {
   const [summaries, setSummaries] = useState<DeckQueueSummary[]>([]);
   const [allDecks, setAllDecks] = useState<DeckItem[]>([]);
   const [allCards, setAllCards] = useState<CardItem[]>([]);
+  const [resolvedCardLevels, setResolvedCardLevels] = useState<Map<string, ResolvedCardLevel>>(
+    new Map()
+  );
   const [earliestNextDueAt, setEarliestNextDueAt] = useState<number | null>(null);
   const [totalBuriedCount, setTotalBuriedCount] = useState(0);
   const [todayReviewCount, setTodayReviewCount] = useState(0);
@@ -176,9 +188,11 @@ export const ReviewView: React.FC = () => {
         getTodayReviewCount(activeLanguageId, settings, false),
       ]);
 
+      const resolvedMap = await resolveLevelsForCards(cards);
       setSummaries(sList);
       setAllDecks(sList.map((s) => s.deck));
       setAllCards(cards);
+      setResolvedCardLevels(resolvedMap);
       setEarliestNextDueAt(nextDue);
       setTotalBuriedCount(buried);
       setTodayReviewCount(todayCount);
@@ -222,10 +236,17 @@ export const ReviewView: React.FC = () => {
   const availableLevels = useMemo(() => {
     const set = new Set<string>();
     for (const c of allCards) {
-      if (!c.suspended && c.level?.trim()) set.add(c.level.trim());
+      if (c.suspended) continue;
+      const lvl =
+        resolvedCardLevels.get(c.id)?.level ?? sanitizeLevelForLanguage(c.languageId, c.level);
+      if (lvl) set.add(lvl);
     }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [allCards]);
+    return Array.from(set).sort(
+      (a, b) =>
+        getLevelSortOrder(activeLanguageId, a) - getLevelSortOrder(activeLanguageId, b) ||
+        a.localeCompare(b)
+    );
+  }, [allCards, resolvedCardLevels, activeLanguageId]);
 
   useEffect(() => {
     if (!customSource && availableSources.length > 0) setCustomSource(availableSources[0]);
@@ -305,9 +326,11 @@ export const ReviewView: React.FC = () => {
   const speakText = useCallback(
     (text: string, overrideRate?: number) => {
       if (!text) return;
-      const ttsCode = pack.ttsCode || 'ja-JP';
+      const targetPack = getLanguagePack(currentCard?.languageId || activeLanguageId);
+      const ttsCode = targetPack.ttsCode || 'ja-JP';
       const preferredVoiceId =
-        studySettings.speechVoiceByLang[pack.id] || studySettings.speechVoiceByLang[ttsCode];
+        studySettings.speechVoiceByLang[targetPack.id] ||
+        studySettings.speechVoiceByLang[ttsCode];
       const rate =
         overrideRate !== undefined
           ? overrideRate
@@ -332,7 +355,13 @@ export const ReviewView: React.FC = () => {
         },
       });
     },
-    [pack.id, pack.ttsCode, studySettings.speechVoiceByLang, studySettings.speechRate, slowSpeed]
+    [
+      currentCard?.languageId,
+      activeLanguageId,
+      studySettings.speechVoiceByLang,
+      studySettings.speechRate,
+      slowSpeed,
+    ]
   );
 
   // Auto-play audio when a listening card appears (if enabled in Speech settings)
@@ -352,9 +381,11 @@ export const ReviewView: React.FC = () => {
     if (studySettings.listeningAutoPlay) {
       const targetText = getListeningSpeechText(currentCard);
       const rate = slowSpeed ? 0.7 : studySettings.speechRate;
-      const ttsCode = pack.ttsCode || 'ja-JP';
+      const targetPack = getLanguagePack(currentCard.languageId || activeLanguageId);
+      const ttsCode = targetPack.ttsCode || 'ja-JP';
       const preferredVoiceId =
-        studySettings.speechVoiceByLang[pack.id] || studySettings.speechVoiceByLang[ttsCode];
+        studySettings.speechVoiceByLang[targetPack.id] ||
+        studySettings.speechVoiceByLang[ttsCode];
       setIsSpeakingAudio(true);
       speakWithReliability({
         text: targetText,
@@ -877,6 +908,63 @@ export const ReviewView: React.FC = () => {
     const progressPct =
       totalGoal > 0 ? Math.min(100, Math.round((completedUnique / totalGoal) * 100)) : 0;
 
+    const currentCardLangId = currentCard.languageId || activeLanguageId;
+    const currentResolvedLevel = resolvedCardLevels.get(currentCard.id);
+    const showCurrentCardLevel = showLevelsByLang[currentCardLangId] ?? true;
+    const currentLevelPres = showCurrentCardLevel
+      ? currentResolvedLevel?.presentation ||
+        getLevelBadgePresentation(currentCardLangId, currentCard.level)
+      : null;
+    const currentFreqDisplay =
+      currentResolvedLevel?.frequencyRank ||
+      (currentCard.frequencyBand && currentCard.frequencyBand.trim())
+        ? formatFrequencyBandDisplay(
+            currentResolvedLevel?.frequencyBand || currentCard.frequencyBand,
+            currentResolvedLevel?.frequencyRank
+          )
+        : '';
+
+    const renderBackMetadataRow = () => {
+      if (!currentCard.partOfSpeech && !currentLevelPres && !currentFreqDisplay) {
+        return null;
+      }
+      return (
+        <div className="space-y-1">
+          <div className="flex items-center justify-center flex-wrap gap-2 text-xs text-[var(--text-muted)]">
+            {currentCard.partOfSpeech && <span>{currentCard.partOfSpeech}</span>}
+            {currentLevelPres && (
+              <>
+                {currentCard.partOfSpeech && <span aria-hidden="true">·</span>}
+                <span
+                  title={
+                    currentResolvedLevel?.isApproximateFrequency
+                      ? FREQUENCY_LEVEL_DISCLAIMER
+                      : undefined
+                  }
+                  className={`px-2 py-0.5 rounded-md font-semibold ${currentLevelPres.pillClass}`}
+                >
+                  {currentLevelPres.badgeText}
+                </span>
+              </>
+            )}
+            {currentFreqDisplay && (
+              <>
+                {(currentCard.partOfSpeech || currentLevelPres) && (
+                  <span aria-hidden="true">·</span>
+                )}
+                <span>{currentFreqDisplay}</span>
+              </>
+            )}
+          </div>
+          {currentLevelPres && currentResolvedLevel?.isApproximateFrequency && (
+            <p className="text-[10px] text-[var(--text-muted)]">
+              {FREQUENCY_LEVEL_DISCLAIMER}
+            </p>
+          )}
+        </div>
+      );
+    };
+
     return (
       <div className="min-h-screen bg-[var(--background)] text-[var(--text)] flex flex-col pb-24 md:pb-10">
         {/* Session Header & Progress */}
@@ -1213,23 +1301,7 @@ export const ReviewView: React.FC = () => {
                       <div className="text-xl sm:text-2xl font-bold text-[var(--text)] leading-relaxed">
                         {currentCard.meaning}
                       </div>
-                      <div className="flex items-center justify-center flex-wrap gap-2 text-xs text-[var(--text-muted)]">
-                        {currentCard.partOfSpeech && <span>{currentCard.partOfSpeech}</span>}
-                        {currentCard.partOfSpeech && currentCard.level && (
-                          <span aria-hidden="true">·</span>
-                        )}
-                        {currentCard.level && (
-                          <span className="font-semibold text-[var(--text-secondary)]">
-                            {currentCard.level}
-                          </span>
-                        )}
-                        {currentCard.frequencyBand && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{currentCard.frequencyBand}</span>
-                          </>
-                        )}
-                      </div>
+                      {renderBackMetadataRow()}
                       {currentCard.sentence && (
                         <div className="p-3.5 rounded-2xl bg-[var(--surface-muted)] text-sm sm:text-base text-[var(--text-secondary)] leading-relaxed max-w-xl mx-auto">
                           <HighlightedSentence
@@ -1259,19 +1331,7 @@ export const ReviewView: React.FC = () => {
                           {currentCard.reading}
                         </div>
                       )}
-                      {(currentCard.partOfSpeech || currentCard.level) && (
-                        <div className="flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
-                          {currentCard.partOfSpeech && <span>{currentCard.partOfSpeech}</span>}
-                          {currentCard.partOfSpeech && currentCard.level && (
-                            <span aria-hidden="true">·</span>
-                          )}
-                          {currentCard.level && (
-                            <span className="font-semibold text-[var(--text-secondary)]">
-                              {currentCard.level}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                      {renderBackMetadataRow()}
                       {currentCard.sentence && (
                         <div className="p-3.5 rounded-2xl bg-[var(--surface-muted)] text-sm text-[var(--text-secondary)] leading-relaxed max-w-xl mx-auto">
                           <HighlightedSentence
@@ -1304,6 +1364,7 @@ export const ReviewView: React.FC = () => {
                           {currentCard.meaning}
                         </div>
                       )}
+                      {renderBackMetadataRow()}
                       {currentCard.sentence && (
                         <div className="p-3.5 rounded-2xl bg-[var(--surface-muted)] text-sm text-[var(--text-secondary)] leading-relaxed max-w-xl mx-auto">
                           <HighlightedSentence
@@ -1349,19 +1410,7 @@ export const ReviewView: React.FC = () => {
                             {currentCard.meaning}
                           </div>
                         )}
-                        {(currentCard.partOfSpeech || currentCard.level) && (
-                          <div className="flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
-                            {currentCard.partOfSpeech && <span>{currentCard.partOfSpeech}</span>}
-                            {currentCard.partOfSpeech && currentCard.level && (
-                              <span aria-hidden="true">·</span>
-                            )}
-                            {currentCard.level && (
-                              <span className="font-semibold text-[var(--text-secondary)]">
-                                {currentCard.level}
-                              </span>
-                            )}
-                          </div>
-                        )}
+                        {renderBackMetadataRow()}
                       </div>
                     );
                   })()}
@@ -1386,25 +1435,7 @@ export const ReviewView: React.FC = () => {
                           {currentCard.meaning}
                         </div>
                       )}
-                      {(currentCard.partOfSpeech || currentCard.level || currentCard.frequencyBand) && (
-                        <div className="flex items-center justify-center flex-wrap gap-2 text-xs text-[var(--text-muted)]">
-                          {currentCard.partOfSpeech && <span>{currentCard.partOfSpeech}</span>}
-                          {currentCard.partOfSpeech && currentCard.level && (
-                            <span aria-hidden="true">·</span>
-                          )}
-                          {currentCard.level && (
-                            <span className="font-semibold text-[var(--text-secondary)]">
-                              {currentCard.level}
-                            </span>
-                          )}
-                          {currentCard.frequencyBand && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>{currentCard.frequencyBand}</span>
-                            </>
-                          )}
-                        </div>
-                      )}
+                      {renderBackMetadataRow()}
                       {currentCard.sentence && (
                         <div className="p-3.5 rounded-2xl bg-[var(--surface-muted)] text-sm sm:text-base text-[var(--text-secondary)] leading-relaxed max-w-xl mx-auto">
                           <HighlightedSentence
@@ -1518,10 +1549,21 @@ export const ReviewView: React.FC = () => {
         <CardEditModal
           card={editingCard}
           decks={allDecks}
-          languageId={activeLanguageId}
+          languageId={editingCard?.languageId || activeLanguageId}
           onClose={() => setEditingCard(null)}
           onSaved={async (updated) => {
             if (!updated || !session) return;
+            try {
+              const refreshed = await resolveLevelsForCards([updated]);
+              setResolvedCardLevels((prev) => {
+                const next = new Map(prev);
+                const r = refreshed.get(updated.id);
+                if (r) next.set(updated.id, r);
+                return next;
+              });
+            } catch {
+              // Ignore level refresh failure
+            }
             if (updated.suspended || updated.buried) {
               removeCardFromQueueAndAdvance(updated.id);
             } else {
@@ -1929,11 +1971,14 @@ export const ReviewView: React.FC = () => {
                     onChange={(e) => setCustomLevel(e.target.value)}
                     className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] text-[var(--text)]"
                   >
-                    {availableLevels.map((lvl) => (
-                      <option key={lvl} value={lvl}>
-                        {lvl}
-                      </option>
-                    ))}
+                    {availableLevels.map((lvl) => {
+                      const pres = getLevelBadgePresentation(activeLanguageId, lvl);
+                      return (
+                        <option key={lvl} value={lvl}>
+                          {pres ? pres.badgeText : lvl}
+                        </option>
+                      );
+                    })}
                   </select>
                 )}
               </label>

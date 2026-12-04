@@ -6,6 +6,7 @@ import { logEvent } from '../core/eventLogger';
 import { DEFAULT_GEMINI_MODEL, getStoredModel, setStoredModel } from '../ai/gemini';
 
 import type { ZhPinyinMode } from '../core/pinyinUtils';
+import { getStudySettings, saveStudySettings } from '../core/studySettings';
 export type { ZhPinyinMode };
 
 export type FuriganaMode = 'always' | 'hover' | 'never';
@@ -23,6 +24,8 @@ interface AppState {
   koRomanizationMode: KoRomanizationMode;
   colorCodingEnabled: boolean;
   jlptUnderlineEnabled: boolean;
+  showLevelsByLang: Record<string, boolean>;
+  colorByLevelByLang: Record<string, boolean>;
   fontSize: FontSize;
   activeDocumentId: number | null;
   activeDocument: DocumentItem | null;
@@ -41,6 +44,8 @@ interface AppState {
   setKoRomanizationMode: (mode: KoRomanizationMode) => Promise<void>;
   setColorCodingEnabled: (enabled: boolean) => Promise<void>;
   setJlptUnderlineEnabled: (enabled: boolean) => Promise<void>;
+  setShowLevelsForLanguage: (langId: string, enabled: boolean) => Promise<void>;
+  setColorByLevelForLanguage: (langId: string, enabled: boolean) => Promise<void>;
   setFontSize: (size: FontSize) => Promise<void>;
   setGeminiModel: (model: string) => Promise<void>;
   setActiveDocument: (doc: DocumentItem | null) => void;
@@ -60,6 +65,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   koRomanizationMode: 'off',
   colorCodingEnabled: true,
   jlptUnderlineEnabled: false,
+  showLevelsByLang: {},
+  colorByLevelByLang: {},
   fontSize: 'md',
   activeDocumentId: null,
   activeDocument: null,
@@ -131,9 +138,32 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setJlptUnderlineEnabled: async (enabled: boolean) => {
-    set({ jlptUnderlineEnabled: enabled });
-    await db.settings.put({ key: 'jlptUnderlineEnabled', value: enabled });
-    await logEvent('jlpt_underline_changed', { enabled });
+    await get().setColorByLevelForLanguage('ja', enabled);
+  },
+
+  setShowLevelsForLanguage: async (langId: string, enabled: boolean) => {
+    const nextMap = { ...get().showLevelsByLang, [langId]: enabled };
+    set({ showLevelsByLang: nextMap });
+    const saved = await saveStudySettings({ showLevelsByLang: nextMap });
+    set({ showLevelsByLang: saved.showLevelsByLang });
+    await logEvent('show_levels_changed', { langId, enabled });
+  },
+
+  setColorByLevelForLanguage: async (langId: string, enabled: boolean) => {
+    const nextMap = { ...get().colorByLevelByLang, [langId]: enabled };
+    set({
+      colorByLevelByLang: nextMap,
+      ...(langId === 'ja' ? { jlptUnderlineEnabled: enabled } : {}),
+    });
+    const saved = await saveStudySettings({ colorByLevelByLang: nextMap });
+    set({
+      colorByLevelByLang: saved.colorByLevelByLang,
+      ...(langId === 'ja' ? { jlptUnderlineEnabled: saved.colorByLevelByLang.ja === true } : {}),
+    });
+    if (langId === 'ja') {
+      await db.settings.put({ key: 'jlptUnderlineEnabled', value: enabled });
+    }
+    await logEvent('color_by_level_changed', { langId, enabled });
   },
 
   setFontSize: async (fontSize: FontSize) => {
@@ -179,8 +209,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       const activeKoRomanization: KoRomanizationMode =
         koRomanizationSetting?.value === 'rr' ? 'rr' : 'off';
       const activeColor = colorSetting?.value !== undefined ? colorSetting.value : true;
-      const activeJlptUnderline = jlptUnderlineSetting?.value !== undefined ? jlptUnderlineSetting.value : false;
+      const activeJlptUnderline = jlptUnderlineSetting?.value !== undefined ? Boolean(jlptUnderlineSetting.value) : false;
       const activeFont = fontSetting?.value || 'md';
+      const study = await getStudySettings();
+      const showLevelsByLang = { ...(study.showLevelsByLang || {}) };
+      const colorByLevelByLang = { ...(study.colorByLevelByLang || {}) };
+      if (colorByLevelByLang.ja === undefined && activeJlptUnderline) {
+        colorByLevelByLang.ja = true;
+      }
 
       set({
         activeLanguageId: activeLang,
@@ -190,7 +226,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         zhToneColors: activeZhToneColors,
         koRomanizationMode: activeKoRomanization,
         colorCodingEnabled: activeColor,
-        jlptUnderlineEnabled: activeJlptUnderline,
+        jlptUnderlineEnabled: colorByLevelByLang.ja === true,
+        showLevelsByLang,
+        colorByLevelByLang,
         fontSize: activeFont,
         geminiModel: storedModel || DEFAULT_GEMINI_MODEL,
       });

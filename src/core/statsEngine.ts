@@ -10,13 +10,21 @@ import {
   type StudySettings,
 } from './studySettings';
 import { getStatsCacheVersion } from './statsCache';
-import { getLanguagePack } from '../packs/registry';
+import {
+  getLanguageLevelState,
+  rankToFrequencyLevel,
+  resolveLevelsForCards,
+  resolveWordLevel,
+  sanitizeLevelForLanguage,
+} from './levelSystems';
+import { collectNormalizedForms, normalizeLookupKey } from './textNormalize';
 import type { DemoSyntheticMeta } from './demoData';
 
 export type StatsPeriod = '7d' | '30d' | '90d' | '1y' | 'all';
 
 export interface StatsQueryOptions {
   languageId: string; // 'all' or pack id ('ja', 'es')
+  fallbackLanguageId?: string;
   deckId: string; // 'all' or specific deck id
   cardType?: 'all' | CardType; // 'all' or specific card type
   period: StatsPeriod;
@@ -203,6 +211,8 @@ export interface DashboardStats {
   leechCards: HardCardSummary[];
   levelProgress: {
     systemName: string;
+    isApproximateFrequency: boolean;
+    unrankedLabel: string;
     supportsKanji: boolean;
     hasImportedVocab: boolean;
     hasImportedKanji: boolean;
@@ -308,7 +318,8 @@ export async function computeDashboardStats(
   const s = opts.studySettings;
   const cacheVersion = getStatsCacheVersion();
   const cardTypeFilter: 'all' | CardType = opts.cardType || 'all';
-  const cacheKey = `${opts.languageId}|${opts.deckId}|${cardTypeFilter}|${opts.period}|${opts.includeDemoData}|${s.dayResetHour}|${s.desiredRetention}|${s.dailyGoalReviews}|${s.streakMinReviews}|${s.streakFreezeEnabled}|${s.leechThreshold}|${cacheVersion}`;
+  const fallbackLang = opts.fallbackLanguageId || 'ja';
+  const cacheKey = `${opts.languageId}|${opts.languageId === 'all' ? fallbackLang : ''}|${opts.deckId}|${cardTypeFilter}|${opts.period}|${opts.includeDemoData}|${s.dayResetHour}|${s.desiredRetention}|${s.dailyGoalReviews}|${s.streakMinReviews}|${s.streakFreezeEnabled}|${s.leechThreshold}|${cacheVersion}`;
 
   if (opts.nowMs === undefined) {
     const cached = statsCache.get(cacheKey);
@@ -992,15 +1003,13 @@ export async function computeDashboardStats(
     .sort((a, b) => (b.lapses ?? 0) - (a.lapses ?? 0))
     .map(toHardSummary);
 
-  // 13. Progress by Level (strictly using imported totals only; clearly showing No level)
-  const targetLangForLevel = opts.languageId === 'all' ? 'ja' : opts.languageId;
-  const pack = getLanguagePack(targetLangForLevel);
-  const levelCodes = pack.levelSystem.levels.map((l) => l.code);
+  // 13. Progress by Level (strictly using language-specific level system & installed data)
+  const targetLangForLevel =
+    opts.languageId === 'all' ? opts.fallbackLanguageId || 'ja' : opts.languageId;
   const supportsKanji = targetLangForLevel === 'ja';
 
-  const levelProgressRows = await computeLevelProgress({
+  const levelProgressResult = await computeLevelProgress({
     languageId: targetLangForLevel,
-    levelSystemLevels: pack.levelSystem.levels,
     cards: cards.filter((c) => c.languageId === targetLangForLevel),
     wordStatuses: wordStatusesRaw.filter((w) => w.languageId === targetLangForLevel),
     demoWordStatuses:
@@ -1156,11 +1165,13 @@ export async function computeDashboardStats(
     hardestCards,
     leechCards,
     levelProgress: {
-      systemName: pack.levelSystem.name,
+      systemName: levelProgressResult.systemName,
+      isApproximateFrequency: levelProgressResult.isApproximateFrequency,
+      unrankedLabel: levelProgressResult.unrankedLabel,
       supportsKanji,
-      hasImportedVocab: levelProgressRows.hasImportedVocab,
-      hasImportedKanji: levelProgressRows.hasImportedKanji,
-      rows: levelProgressRows.rows,
+      hasImportedVocab: levelProgressResult.hasImportedVocab,
+      hasImportedKanji: levelProgressResult.hasImportedKanji,
+      rows: levelProgressResult.rows,
     },
     lookups: {
       daily: lookupsDaily,
@@ -1173,7 +1184,7 @@ export async function computeDashboardStats(
     allDecks: decks,
   };
 
-  if (opts.nowMs === undefined && levelCodes.length >= 0) {
+  if (opts.nowMs === undefined) {
     statsCache.set(cacheKey, result);
   }
 
@@ -1184,21 +1195,26 @@ const KANJI_CHAR_REGEX = /[\u4e00-\u9faf\u3400-\u4dbf]/;
 
 async function computeLevelProgress(params: {
   languageId: string;
-  levelSystemLevels: { code: string; label: string; rankOrder: number }[];
   cards: CardItem[];
   wordStatuses: { word: string; status: string }[];
   demoWordStatuses: { word: string; status: string; level?: string }[];
   supportsKanji: boolean;
 }): Promise<{
+  systemName: string;
+  isApproximateFrequency: boolean;
+  unrankedLabel: string;
   hasImportedVocab: boolean;
   hasImportedKanji: boolean;
   rows: LevelProgressRow[];
 }> {
-  const { languageId, levelSystemLevels, cards, wordStatuses, demoWordStatuses, supportsKanji } =
-    params;
+  const { languageId, cards, wordStatuses, demoWordStatuses, supportsKanji } = params;
+  const langState = await getLanguageLevelState(languageId);
+  const { systemInfo } = langState;
+  const levelSystemLevels = systemInfo.system.levels;
 
   const knownOrLearnedWords = new Set<string>();
   const cardLevelByWord = new Map<string, string>();
+  const cardRankByWord = new Map<string, number>();
   const learnedKanjiChars = new Set<string>();
 
   for (const ws of wordStatuses) {
@@ -1214,7 +1230,8 @@ async function computeLevelProgress(params: {
   for (const dws of demoWordStatuses) {
     if (dws.status === 'known' || dws.status === 'learning') {
       knownOrLearnedWords.add(dws.word);
-      if (dws.level) cardLevelByWord.set(dws.word, dws.level.toUpperCase());
+      const cleanDemoLevel = sanitizeLevelForLanguage(languageId, dws.level);
+      if (cleanDemoLevel) cardLevelByWord.set(dws.word, cleanDemoLevel.toUpperCase());
       if (supportsKanji) {
         for (const ch of dws.word) {
           if (KANJI_CHAR_REGEX.test(ch)) learnedKanjiChars.add(ch);
@@ -1222,59 +1239,157 @@ async function computeLevelProgress(params: {
       }
     }
   }
-  for (const c of cards) {
-    if (c.suspended) continue;
-    if ((c.reps ?? 0) > 0 || c.state === State.Review || c.state === State.Learning) {
-      const key = c.lemma || c.word;
-      if (key) {
-        knownOrLearnedWords.add(key);
-        if (c.level) cardLevelByWord.set(key, c.level.toUpperCase());
+
+  const activeLearnedCards = cards.filter(
+    (c) =>
+      !c.suspended &&
+      ((c.reps ?? 0) > 0 || c.state === State.Review || c.state === State.Learning)
+  );
+  const resolvedCardMap = await resolveLevelsForCards(activeLearnedCards);
+
+  for (const c of activeLearnedCards) {
+    const key = c.lemma || c.word;
+    if (key) {
+      knownOrLearnedWords.add(key);
+      const res = resolvedCardMap.get(c.id);
+      const resolvedLvl = res?.level || sanitizeLevelForLanguage(languageId, c.level);
+      if (resolvedLvl && !cardLevelByWord.has(key)) {
+        cardLevelByWord.set(key, resolvedLvl.toUpperCase());
       }
-      if (supportsKanji) {
-        for (const ch of c.word) {
-          if (KANJI_CHAR_REGEX.test(ch)) learnedKanjiChars.add(ch);
-        }
+      const rank = res?.frequencyRank;
+      if (typeof rank === 'number' && rank > 0 && !cardRankByWord.has(key)) {
+        cardRankByWord.set(key, rank);
+      }
+    }
+    if (supportsKanji) {
+      for (const ch of c.word) {
+        if (KANJI_CHAR_REGEX.test(ch)) learnedKanjiChars.add(ch);
       }
     }
   }
 
-  // Imported vocab totals by level (indexed Dexie counts, never scans full 200k dictionary)
-  const totalImportedVocab = await db.jmdictEntries
+  const totalImportedDict = await db.jmdictEntries
     .where('languageCode')
     .equals(languageId)
+    .filter((e) => !e.kinds?.includes('sentences'))
     .count();
 
   const vocabImportedMap = new Map<string, number>();
   let summedVocabLevels = 0;
-  for (const lvl of levelSystemLevels) {
-    const cnt = await db.jmdictEntries
-      .where('jlptLevel')
-      .equals(lvl.code)
-      .filter((e) => e.languageCode === languageId)
-      .count();
-    vocabImportedMap.set(lvl.code, cnt);
-    summedVocabLevels += cnt;
-  }
-  const vocabNoLevelTotal = Math.max(0, totalImportedVocab - summedVocabLevels);
+  let totalImportedVocab = totalImportedDict;
+  let vocabNoLevelTotal = 0;
 
-  // Resolve levels for user's known/learned words using indexed *forms lookup
+  if (systemInfo.isApproximateFrequency) {
+    const freqRows = await db.frequencyEntries
+      .where('languageCode')
+      .equals(languageId)
+      .toArray();
+
+    if (freqRows.length > 0) {
+      for (const row of freqRows) {
+        const lvlCode = rankToFrequencyLevel(row.rank);
+        if (lvlCode) {
+          vocabImportedMap.set(lvlCode, (vocabImportedMap.get(lvlCode) || 0) + 1);
+          summedVocabLevels += 1;
+        }
+      }
+      totalImportedVocab = Math.max(totalImportedDict, freqRows.length);
+      vocabNoLevelTotal = Math.max(0, totalImportedVocab - summedVocabLevels);
+    } else if (totalImportedDict > 0) {
+      const dictRows = await db.jmdictEntries
+        .where('languageCode')
+        .equals(languageId)
+        .filter((e) => !e.kinds?.includes('sentences'))
+        .toArray();
+      for (const e of dictRows) {
+        const lvlCode = rankToFrequencyLevel(e.frequencyRank);
+        if (lvlCode) {
+          vocabImportedMap.set(lvlCode, (vocabImportedMap.get(lvlCode) || 0) + 1);
+          summedVocabLevels += 1;
+        }
+      }
+      vocabNoLevelTotal = Math.max(0, totalImportedDict - summedVocabLevels);
+    }
+  } else {
+    for (const lvl of levelSystemLevels) {
+      const cnt = await db.jmdictEntries
+        .where('jlptLevel')
+        .equals(lvl.code)
+        .filter((e) => e.languageCode === languageId && !e.kinds?.includes('sentences'))
+        .count();
+      vocabImportedMap.set(lvl.code, cnt);
+      summedVocabLevels += cnt;
+    }
+    vocabNoLevelTotal = Math.max(0, totalImportedVocab - summedVocabLevels);
+  }
+
+  // Resolve levels for user's known/learned words using frequency table + indexed *forms lookup
   const wordsArr = Array.from(knownOrLearnedWords);
   const resolvedVocabLevels = new Map<string, string>();
-  if (wordsArr.length > 0 && totalImportedVocab > 0) {
+  const resolvedVocabRanks = new Map<string, number>();
+
+  if (wordsArr.length > 0 && langState.hasInstalledData) {
     const CHUNK = 200;
     for (let i = 0; i < wordsArr.length; i += CHUNK) {
       const slice = wordsArr.slice(i, i + CHUNK);
-      const matches = await db.jmdictEntries
-        .where('forms')
-        .anyOf(slice)
-        .filter((e) => e.languageCode === languageId)
-        .toArray();
-      for (const m of matches) {
-        const lvl = m.jlptLevel?.toUpperCase() || '';
-        if (!lvl) continue;
-        for (const f of m.forms || []) {
-          if (knownOrLearnedWords.has(f) && !resolvedVocabLevels.has(f)) {
-            resolvedVocabLevels.set(f, lvl);
+      const normKeys = slice.map((w) => normalizeLookupKey(w, languageId));
+      const freqIds = normKeys.map((k) => `${languageId}:${k}`);
+      const freqRows = await db.frequencyEntries.bulkGet(freqIds).catch(() => []);
+      for (let j = 0; j < slice.length; j++) {
+        const r = freqRows[j];
+        if (r && typeof r.rank === 'number' && r.rank > 0) {
+          resolvedVocabRanks.set(slice[j], r.rank);
+        }
+      }
+
+      if (totalImportedDict > 0) {
+        const forms = collectNormalizedForms(slice, languageId);
+        const matches =
+          forms.length > 0
+            ? await db.jmdictEntries
+                .where('forms')
+                .anyOf(forms)
+                .filter((e) => e.languageCode === languageId && !e.kinds?.includes('sentences'))
+                .toArray()
+            : [];
+
+        const sliceNormMap = new Map<string, string[]>();
+        for (const w of slice) {
+          const k = normalizeLookupKey(w, languageId);
+          if (k) {
+            const arr = sliceNormMap.get(k) || [];
+            arr.push(w);
+            sliceNormMap.set(k, arr);
+          }
+        }
+
+        for (const m of matches) {
+          const lvl = sanitizeLevelForLanguage(languageId, m.jlptLevel)?.toUpperCase() || '';
+          const mRank =
+            typeof m.frequencyRank === 'number' && m.frequencyRank > 0
+              ? m.frequencyRank
+              : undefined;
+          const candidateKeys = new Set<string>();
+          const pKey = normalizeLookupKey(m.primaryWord, languageId);
+          if (pKey) candidateKeys.add(pKey);
+          for (const f of m.forms || []) {
+            const fk = normalizeLookupKey(f, languageId);
+            if (fk) candidateKeys.add(fk);
+          }
+          for (const ck of candidateKeys) {
+            const matchingWords = sliceNormMap.get(ck);
+            if (!matchingWords) continue;
+            for (const w of matchingWords) {
+              if (lvl && !resolvedVocabLevels.has(w)) {
+                resolvedVocabLevels.set(w, lvl);
+              }
+              if (
+                mRank &&
+                (!resolvedVocabRanks.has(w) || mRank < (resolvedVocabRanks.get(w) || Infinity))
+              ) {
+                resolvedVocabRanks.set(w, mRank);
+              }
+            }
           }
         }
       }
@@ -1286,15 +1401,21 @@ async function computeLevelProgress(params: {
   let wordsKnownNoLevel = 0;
 
   for (const w of wordsArr) {
-    const lvl = (resolvedVocabLevels.get(w) || cardLevelByWord.get(w) || '').toUpperCase();
-    if (lvl && levelCodeSet.has(lvl)) {
-      wordsKnownPerLevel.set(lvl, (wordsKnownPerLevel.get(lvl) || 0) + 1);
+    const resolved = resolveWordLevel({
+      languageId,
+      explicitLevel: resolvedVocabLevels.get(w) || cardLevelByWord.get(w),
+      frequencyRank: resolvedVocabRanks.get(w) ?? cardRankByWord.get(w),
+      systemInfo,
+    });
+    const lvlUpper = (resolved.level || '').toUpperCase();
+    if (lvlUpper && levelCodeSet.has(lvlUpper)) {
+      wordsKnownPerLevel.set(lvlUpper, (wordsKnownPerLevel.get(lvlUpper) || 0) + 1);
     } else {
       wordsKnownNoLevel += 1;
     }
   }
 
-  // Imported kanji totals by level (for Japanese)
+  // Imported kanji totals by level (for Japanese only)
   const kanjiImportedMap = new Map<string, number>();
   const kanjiKnownMap = new Map<string, number>();
   let kanjiNoLevelTotal = 0;
@@ -1321,7 +1442,6 @@ async function computeLevelProgress(params: {
       }
     }
 
-    // Any learned kanji not in any imported kanji list also counts as No level
     for (const ch of learnedKanjiChars) {
       if (!importedKanjiSet.has(ch)) {
         kanjiKnownNoLevel += 1;
@@ -1341,7 +1461,7 @@ async function computeLevelProgress(params: {
 
   rows.push({
     code: 'NO_LEVEL',
-    label: 'No level',
+    label: systemInfo.unrankedLabel,
     isNoLevel: true,
     wordsKnownOrLearned: wordsKnownNoLevel,
     wordsImportedTotal: vocabNoLevelTotal,
@@ -1350,6 +1470,9 @@ async function computeLevelProgress(params: {
   });
 
   return {
+    systemName: systemInfo.systemName,
+    isApproximateFrequency: systemInfo.isApproximateFrequency,
+    unrankedLabel: systemInfo.unrankedLabel,
     hasImportedVocab: totalImportedVocab > 0,
     hasImportedKanji: totalImportedKanji > 0,
     rows,

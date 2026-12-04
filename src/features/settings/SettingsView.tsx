@@ -58,6 +58,12 @@ import { downloadBackupFile, restoreFromBackup } from '../../core/backup';
 import { getRecentEvents, clearEventLogs } from '../../core/eventLogger';
 import { runTokenizerDiagnostics, type TokenizerDiagnosticsInfo } from '../../packs/japanese/tokenizer';
 import { packSupportsRuby } from '../../core/languagePack';
+import {
+  FREQUENCY_LEVEL_DISCLAIMER,
+  getLanguageLevelState,
+  getLevelBadgePresentation,
+  type LanguageLevelState,
+} from '../../core/levelSystems';
 import { getAllLanguagePacks, getLanguagePack } from '../../packs/registry';
 import { LanguagePackManagerGrid } from '../packs/LanguagePackManagerGrid';
 import {
@@ -125,8 +131,10 @@ export const SettingsView: React.FC = () => {
     setKoRomanizationMode,
     colorCodingEnabled,
     setColorCodingEnabled,
-    jlptUnderlineEnabled,
-    setJlptUnderlineEnabled,
+    showLevelsByLang,
+    setShowLevelsForLanguage,
+    colorByLevelByLang,
+    setColorByLevelForLanguage,
     fontSize,
     setFontSize,
     geminiModel,
@@ -145,6 +153,8 @@ export const SettingsView: React.FC = () => {
   const [studyDecks, setStudyDecks] = useState<DeckItem[]>([]);
   const [studyScopeDeckId, setStudyScopeDeckId] = useState<string>('global');
   const [studySavedToast, setStudySavedToast] = useState(false);
+  const [levelSettingsLangId, setLevelSettingsLangId] = useState<string>(activeLanguageId);
+  const [levelLangState, setLevelLangState] = useState<LanguageLevelState | null>(null);
 
   // Developer tools / demo data state
   const [devSettings, setDevSettings] = useState<DeveloperSettings>(DEFAULT_DEVELOPER_SETTINGS);
@@ -302,6 +312,24 @@ export const SettingsView: React.FC = () => {
       unsubWorker();
     };
   }, []);
+
+  useEffect(() => {
+    setLevelSettingsLangId(activeLanguageId);
+  }, [activeLanguageId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getLanguageLevelState(levelSettingsLangId)
+      .then((state) => {
+        if (!cancelled) setLevelLangState(state);
+      })
+      .catch(() => {
+        if (!cancelled) setLevelLangState(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [levelSettingsLangId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1094,52 +1122,6 @@ export const SettingsView: React.FC = () => {
                 <span className="font-bold">{colorCodingEnabled ? 'ON' : 'OFF'}</span>
               </button>
             </div>
-
-            {/* JLPT level underline coloring toggle (Japanese only, off by default) */}
-            {activeLanguageId === 'ja' && (
-              <div className="space-y-2 sm:col-span-2 pt-2 border-t border-[var(--border)]">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <label className="text-xs font-semibold text-[var(--text)] block">
-                      Word-Underline Coloring by JLPT Level
-                    </label>
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      Highlights words in the Reader with color-coded underlines according to their imported JLPT difficulty level (off by default).
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => setJlptUnderlineEnabled(!jlptUnderlineEnabled)}
-                    className={`px-4 py-1.5 rounded-xl border text-xs font-bold transition shrink-0 ${
-                      jlptUnderlineEnabled
-                        ? 'border-indigo-600 bg-[var(--accent-subtle)] text-[var(--accent-text)] dark:border-indigo-500 shadow-xs'
-                        : 'border-[var(--border)] text-[var(--text-muted)] hover:bg-[var(--surface-muted)]'
-                    }`}
-                  >
-                    {jlptUnderlineEnabled ? 'ON' : 'OFF'}
-                  </button>
-                </div>
-
-                {/* JLPT Level color legend preview */}
-                <div className="flex items-center gap-2 pt-1 flex-wrap text-[11px]">
-                  <span className="text-[var(--text-muted)] text-[10px] font-semibold uppercase">Preview:</span>
-                  <span className="px-2 py-0.5 rounded-md font-bold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 underline decoration-emerald-500 decoration-2 underline-offset-4">
-                    N5 (Beginner)
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md font-bold bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300 border border-sky-200 dark:border-sky-800 underline decoration-sky-500 decoration-2 underline-offset-4">
-                    N4 (Elementary)
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md font-bold bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800 underline decoration-amber-500 decoration-2 underline-offset-4">
-                    N3 (Intermediate)
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md font-bold bg-orange-50 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300 border border-orange-200 dark:border-orange-800 underline decoration-orange-500 decoration-2 underline-offset-4">
-                    N2 (Upper Intermediate)
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md font-bold bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-200 dark:border-rose-800 underline decoration-rose-500 decoration-2 underline-offset-4">
-                    N1 (Advanced)
-                  </span>
-                </div>
-              </div>
-            )}
           </div>
         </div>
 
@@ -1501,6 +1483,121 @@ export const SettingsView: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {/* Per-language Level display & word coloring toggles */}
+            {(() => {
+              const targetPack = getLanguagePack(levelSettingsLangId);
+              const showLevels = showLevelsByLang[levelSettingsLangId] !== false;
+              const colorByLevel = colorByLevelByLang[levelSettingsLangId] === true;
+              const systemInfo = levelLangState?.systemInfo;
+              const systemName = systemInfo?.systemName || targetPack.levelSystem.name;
+              const levelsList = systemInfo?.system.levels || targetPack.levelSystem.levels;
+              const isApprox =
+                systemInfo?.isApproximateFrequency ??
+                (targetPack.id !== 'ja' && targetPack.id !== 'zh');
+
+              return (
+                <div className="pt-4 border-t border-[var(--border)] space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <span className="text-xs font-bold text-[var(--text)] block">
+                        Levels & Word Colouring (Per Language)
+                      </span>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        Active system for {targetPack.name}: <span className="font-semibold text-[var(--text-secondary)]">{systemName}</span>
+                        {isApprox ? ` — ${FREQUENCY_LEVEL_DISCLAIMER}` : ''}
+                      </p>
+                    </div>
+                    <select
+                      aria-label="Language for level settings"
+                      value={levelSettingsLangId}
+                      onChange={(e) => setLevelSettingsLangId(e.target.value)}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] text-xs font-semibold text-[var(--text)] shrink-0"
+                    >
+                      {allPacks.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.flagEmoji} {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="p-3.5 rounded-2xl bg-[var(--surface-muted)]/60 border border-[var(--border)] flex items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <span className="text-xs font-semibold text-[var(--text)] block">
+                          Show levels
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)] block">
+                          Display {systemName} badges on {targetPack.name} popups, cards, reviews, and text stats.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowLevelsForLanguage(levelSettingsLangId, !showLevels);
+                          setStudySavedToast(true);
+                          setTimeout(() => setStudySavedToast(false), 1800);
+                        }}
+                        className={`px-4 py-1.5 rounded-xl border text-xs font-bold transition shrink-0 ${
+                          showLevels
+                            ? 'border-indigo-600 bg-[var(--accent-subtle)] text-[var(--accent-text)] dark:border-indigo-500 shadow-xs'
+                            : 'border-[var(--border)] text-[var(--text-muted)] hover:bg-[var(--surface-muted)]'
+                        }`}
+                      >
+                        {showLevels ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+
+                    <div className="p-3.5 rounded-2xl bg-[var(--surface-muted)]/60 border border-[var(--border)] flex items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <span className="text-xs font-semibold text-[var(--text)] block">
+                          Colour words by level
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)] block">
+                          Underline {targetPack.name} words in the Reader using {systemName} colours (off by default).
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setColorByLevelForLanguage(levelSettingsLangId, !colorByLevel);
+                          setStudySavedToast(true);
+                          setTimeout(() => setStudySavedToast(false), 1800);
+                        }}
+                        className={`px-4 py-1.5 rounded-xl border text-xs font-bold transition shrink-0 ${
+                          colorByLevel
+                            ? 'border-indigo-600 bg-[var(--accent-subtle)] text-[var(--accent-text)] dark:border-indigo-500 shadow-xs'
+                            : 'border-[var(--border)] text-[var(--text-muted)] hover:bg-[var(--surface-muted)]'
+                        }`}
+                      >
+                        {colorByLevel ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Level color legend preview for the selected language */}
+                  <div className="flex items-center gap-2 flex-wrap text-[11px]">
+                    <span className="text-[var(--text-muted)] text-[10px] font-semibold uppercase">
+                      {systemName} preview:
+                    </span>
+                    {levelsList.map((lvl) => {
+                      const pres = getLevelBadgePresentation(levelSettingsLangId, lvl.code);
+                      return (
+                        <span
+                          key={lvl.code}
+                          className={`px-2 py-0.5 rounded-md font-bold ${
+                            pres?.pillClass || 'bg-slate-100 text-slate-700'
+                          } ${pres?.underlineClass || ''}`}
+                        >
+                          {lvl.label}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </section>
 

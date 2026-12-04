@@ -30,47 +30,18 @@ import {
 } from '../core/pinyinUtils';
 import { romanizeKorean } from '../core/koreanRomanization';
 import { turkishCandidates, type TurkishCandidate, type TurkishOptions } from '../core/turkishStemmer';
+import {
+  CEFR_LEVEL_SYSTEM,
+  TOPIK_LEVEL_SYSTEM,
+  HSK_LEVEL_SYSTEM,
+  FREQUENCY_LEVEL_SYSTEM,
+} from '../core/levelSystems';
 
-export const CEFR_LEVEL_SYSTEM: DifficultyLevelSystem = {
-  id: 'cefr',
-  name: 'CEFR',
-  levels: [
-    { code: 'A1', label: 'A1 (Breakthrough)', color: 'emerald', rankOrder: 1 },
-    { code: 'A2', label: 'A2 (Waystage)', color: 'sky', rankOrder: 2 },
-    { code: 'B1', label: 'B1 (Threshold)', color: 'amber', rankOrder: 3 },
-    { code: 'B2', label: 'B2 (Vantage)', color: 'indigo', rankOrder: 4 },
-    { code: 'C1', label: 'C1 (Effective)', color: 'purple', rankOrder: 5 },
-    { code: 'C2', label: 'C2 (Mastery)', color: 'rose', rankOrder: 6 },
-  ],
-  defaultLevel: 'A1',
-};
-
-export const TOPIK_LEVEL_SYSTEM: DifficultyLevelSystem = {
-  id: 'topik',
-  name: 'TOPIK',
-  levels: [
-    { code: 'TOPIK 1', label: 'TOPIK 1 (Beginner)', color: 'emerald', rankOrder: 1 },
-    { code: 'TOPIK 2', label: 'TOPIK 2 (Elementary)', color: 'sky', rankOrder: 2 },
-    { code: 'TOPIK 3', label: 'TOPIK 3 (Intermediate I)', color: 'amber', rankOrder: 3 },
-    { code: 'TOPIK 4', label: 'TOPIK 4 (Intermediate II)', color: 'indigo', rankOrder: 4 },
-    { code: 'TOPIK 5', label: 'TOPIK 5 (Advanced I)', color: 'purple', rankOrder: 5 },
-    { code: 'TOPIK 6', label: 'TOPIK 6 (Advanced II)', color: 'rose', rankOrder: 6 },
-  ],
-  defaultLevel: 'TOPIK 1',
-};
-
-export const HSK_LEVEL_SYSTEM: DifficultyLevelSystem = {
-  id: 'hsk',
-  name: 'HSK',
-  levels: [
-    { code: 'HSK 1', label: 'HSK 1 (Foundations)', color: 'emerald', rankOrder: 1 },
-    { code: 'HSK 2', label: 'HSK 2 (Elementary)', color: 'sky', rankOrder: 2 },
-    { code: 'HSK 3', label: 'HSK 3 (Intermediate)', color: 'amber', rankOrder: 3 },
-    { code: 'HSK 4', label: 'HSK 4 (Upper Intermediate)', color: 'indigo', rankOrder: 4 },
-    { code: 'HSK 5', label: 'HSK 5 (Advanced)', color: 'purple', rankOrder: 5 },
-    { code: 'HSK 6', label: 'HSK 6 (Proficient)', color: 'rose', rankOrder: 6 },
-  ],
-  defaultLevel: 'HSK 1',
+export {
+  CEFR_LEVEL_SYSTEM,
+  TOPIK_LEVEL_SYSTEM,
+  HSK_LEVEL_SYSTEM,
+  FREQUENCY_LEVEL_SYSTEM,
 };
 
 const HANZI_REGEX = /[\u4e00-\u9fff\u3400-\u4dbf]/;

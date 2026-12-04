@@ -3,8 +3,23 @@ import type { LanguagePack, Token } from '../../core/languagePack';
 import { db, type WordStatusType } from '../../db/db';
 import { useAppStore } from '../../store/useAppStore';
 import { JAPANESE_DICTIONARY_SAMPLE } from '../../packs/japanese/dictionaryData';
-import { deriveFrequencyInfo } from '../../packs/japanese/jmdictFrequency';
+import { STARTER_LEXICONS } from '../../packs/starterData';
+import { deriveBandFromRank, deriveFrequencyInfo } from '../../packs/japanese/jmdictFrequency';
 import { getKanjiStatsForText } from '../../packs/japanese/kanjiLookup';
+import { collectNormalizedForms, normalizeLookupKey } from '../../core/textNormalize';
+import {
+  FREQUENCY_LEVEL_DISCLAIMER,
+  NO_FREQUENCY_DATA_LABEL,
+  computeTextDifficultyEstimate,
+  formatFrequencyBandDisplay,
+  getLanguageLevelState,
+  getLevelBadgePresentation,
+  getShortLevelLabel,
+  rankToJlptLevel,
+  resolveWordLevel,
+  sanitizeLevelForLanguage,
+  type LanguageLevelState,
+} from '../../core/levelSystems';
 import {
   X,
   PieChart,
@@ -14,7 +29,6 @@ import {
   ArrowRight,
   BarChart3,
   TrendingUp,
-  Layers,
   Filter,
 } from 'lucide-react';
 
@@ -27,8 +41,9 @@ interface TextStatsModalProps {
 }
 
 interface WordMeta {
-  jlptLevel: string; // 'N5' | 'N4' | 'N3' | 'N2' | 'N1' | 'No level'
-  frequencyBand: string; // 'Top 500' | 'Top 1,000' | 'Top 2,500' | 'Top 5,000' | 'Top 10,000+' | 'Uncommon'
+  levelCode?: string;
+  levelLabel: string;
+  frequencyBand: string;
   priorityBadge?: string;
   reading?: string;
   gloss?: string;
@@ -41,11 +56,14 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
   onClose,
   onSelectWord,
 }) => {
-  const { wordStatuses, setWordStatus } = useAppStore();
-  const [activeTab, setActiveTab] = useState<'overview' | 'jlpt' | 'frequency' | 'kanji'>('overview');
+  const { wordStatuses, setWordStatus, showLevelsByLang } = useAppStore();
+  const isJapanese = pack.id === 'ja';
+  const showLevels = showLevelsByLang[pack.id] !== false;
+
+  const [activeTab, setActiveTab] = useState<'overview' | 'level' | 'frequency' | 'kanji'>('overview');
   const [selectedLevelFilter, setSelectedLevelFilter] = useState<string>('all');
   const [wordMetaMap, setWordMetaMap] = useState<Record<string, WordMeta>>({});
-  const [isLoadingMeta, setIsLoadingMeta] = useState(true);
+  const [langLevelState, setLangLevelState] = useState<LanguageLevelState | null>(null);
   const [kanjiStats, setKanjiStats] = useState<{
     totalUnique: number;
     counts: Record<'N5' | 'N4' | 'N3' | 'N2' | 'N1' | 'unlisted', number>;
@@ -58,7 +76,31 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     unlisted: [],
   });
 
+  // Reset kanji tab or level filter when language changes
   useEffect(() => {
+    if (!isJapanese && activeTab === 'kanji') {
+      setActiveTab('overview');
+    }
+    if (!showLevels && activeTab === 'level') {
+      setActiveTab('overview');
+    }
+  }, [isJapanese, showLevels, activeTab]);
+
+  useEffect(() => {
+    setSelectedLevelFilter('all');
+  }, [pack.id]);
+
+  // Load Kanji stats strictly for Japanese
+  useEffect(() => {
+    if (!isJapanese) {
+      setKanjiStats({
+        totalUnique: 0,
+        counts: { N5: 0, N4: 0, N3: 0, N2: 0, N1: 0, unlisted: 0 },
+        kanjiByLevel: { N5: [], N4: [], N3: [], N2: [], N1: [], unlisted: [] },
+        unlisted: [],
+      });
+      return;
+    }
     let isCancelled = false;
     async function loadKanji() {
       const fullText = tokens.map((t) => t.surface).join('');
@@ -71,9 +113,9 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     return () => {
       isCancelled = true;
     };
-  }, [tokens]);
+  }, [tokens, isJapanese]);
 
-  // Extract unique word keys
+  // Extract unique word tokens
   const uniqueWords = useMemo(() => {
     const wordTokens = tokens.filter((t) => t.isWord && t.surface.trim().length > 0);
     const uniqueMap = new Map<string, Token>();
@@ -86,95 +128,172 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     return Array.from(uniqueMap.values());
   }, [tokens]);
 
-  // Load JLPT and frequency metadata from IndexedDB and sample dictionary
+  // Load language-specific level & frequency metadata from IndexedDB (strictly scoped to pack.id)
   useEffect(() => {
     let isCancelled = false;
 
     async function loadMeta() {
-      setIsLoadingMeta(true);
-      const uniqueKeys = uniqueWords.map((t) => t.baseForm || t.surface);
-      if (uniqueKeys.length === 0) {
-        setIsLoadingMeta(false);
+      const state = await getLanguageLevelState(pack.id);
+      if (isCancelled) return;
+      setLangLevelState(state);
+
+      const uniqueTerms = Array.from(
+        new Set(uniqueWords.flatMap((t) => [t.baseForm || t.surface, t.surface]).filter(Boolean))
+      );
+      if (uniqueTerms.length === 0) {
+        setWordMetaMap({});
         return;
       }
 
       const metaMap: Record<string, WordMeta> = {};
+      const normKeys = Array.from(
+        new Set(uniqueTerms.map((term) => normalizeLookupKey(term, pack.id)).filter(Boolean))
+      );
+
+      const rankByNorm = new Map<string, number>();
+      const dictByNorm = new Map<string, any>();
 
       try {
-        const dbEntries = await db.jmdictEntries.where('forms').anyOf(uniqueKeys).toArray();
-        const entryByForm = new Map<string, any>();
-
-        for (const entry of dbEntries) {
-          for (const form of entry.forms || []) {
-            if (!entryByForm.has(form)) {
-              entryByForm.set(form, entry);
+        if (normKeys.length > 0) {
+          const freqIds = normKeys.map((k) => `${pack.id}:${k}`);
+          const freqRows = await db.frequencyEntries.bulkGet(freqIds);
+          for (let i = 0; i < normKeys.length; i++) {
+            const row = freqRows[i];
+            if (row && typeof row.rank === 'number' && row.rank > 0) {
+              rankByNorm.set(normKeys[i], row.rank);
             }
           }
         }
+      } catch {
+        // ignore DB errors
+      }
 
-        for (const t of uniqueWords) {
-          const key = t.baseForm || t.surface;
-          const entry = entryByForm.get(key) || entryByForm.get(t.surface);
+      try {
+        const forms = collectNormalizedForms(uniqueTerms, pack.id);
+        if (forms.length > 0) {
+          const dbEntries = await db.jmdictEntries
+            .where('forms')
+            .anyOf(forms)
+            .filter(
+              (r) => (r.languageCode || 'ja') === pack.id && !r.kinds?.includes('sentences')
+            )
+            .toArray();
 
-          let jlpt = 'No level';
-          let freqBand = 'Uncommon';
-          let pBadge = 'Uncommon';
-          let reading = t.reading;
-          let gloss: string | undefined = undefined;
-
-          if (entry) {
-            if (entry.jlptLevel && /^N[1-5]$/i.test(entry.jlptLevel)) {
-              jlpt = entry.jlptLevel.toUpperCase();
-            }
-            if (entry.frequencyBand) {
-              freqBand = entry.frequencyBand;
-            } else if (entry.priorityTags && entry.priorityTags.length > 0) {
-              const derived = deriveFrequencyInfo(entry.priorityTags, entry.frequencyRank);
-              freqBand = derived.frequencyBand;
-              pBadge = derived.priorityBadge;
-            }
-            if (entry.readings && entry.readings.length > 0) {
-              reading = reading || entry.readings[0];
-            }
-            if (entry.meanings && entry.meanings.length > 0) {
-              gloss = entry.meanings[0];
+          for (const entry of dbEntries) {
+            const candidateTerms = [entry.primaryWord, ...(entry.forms || [])];
+            for (const f of candidateTerms) {
+              const nk = normalizeLookupKey(f, pack.id);
+              if (!nk) continue;
+              const prev = dictByNorm.get(nk);
+              if (!prev) {
+                dictByNorm.set(nk, entry);
+              } else {
+                const prevScore = prev.priorityScore || 0;
+                const nextScore = entry.priorityScore || 0;
+                const prevHasLvl = Boolean(sanitizeLevelForLanguage(pack.id, prev.jlptLevel));
+                const nextHasLvl = Boolean(sanitizeLevelForLanguage(pack.id, entry.jlptLevel));
+                if ((!prevHasLvl && nextHasLvl) || (prevHasLvl === nextHasLvl && nextScore > prevScore)) {
+                  dictByNorm.set(nk, entry);
+                }
+              }
             }
           }
+        }
+      } catch (err) {
+        console.warn('Failed to load word metadata for stats:', err);
+      }
 
-          // Fallback to sample dictionary if still No level
-          if (jlpt === 'No level') {
+      for (const t of uniqueWords) {
+        const key = t.baseForm || t.surface;
+        const normKey = normalizeLookupKey(key, pack.id);
+        const normSurface = normalizeLookupKey(t.surface, pack.id);
+        const entry = dictByNorm.get(normKey) || dictByNorm.get(normSurface);
+
+        let explicitLevel = sanitizeLevelForLanguage(pack.id, entry?.jlptLevel);
+        let rank: number | undefined =
+          typeof entry?.frequencyRank === 'number' && entry.frequencyRank > 0
+            ? entry.frequencyRank
+            : rankByNorm.get(normKey) ?? rankByNorm.get(normSurface);
+
+        let freqBand: string | undefined = entry?.frequencyBand;
+        let pBadge: string | undefined = undefined;
+        let reading = t.reading;
+        let gloss: string | undefined = entry?.senses?.[0]?.glosses?.[0];
+
+        if (entry?.priorityTags && entry.priorityTags.length > 0) {
+          const derived = deriveFrequencyInfo(entry.priorityTags, rank);
+          if (!freqBand || freqBand === 'Uncommon') freqBand = derived.frequencyBand;
+          if (!rank && derived.frequencyRank) rank = derived.frequencyRank;
+          if (derived.priorityBadge !== NO_FREQUENCY_DATA_LABEL) {
+            pBadge = derived.priorityBadge;
+          }
+        }
+
+        if (!reading && entry) {
+          reading = entry.primaryReading || entry.kana?.[0]?.text;
+        }
+
+        // Strict per-language fallback only (never fall back to Japanese sample for non-ja texts)
+        if (!entry) {
+          if (pack.id === 'ja') {
             const sample = JAPANESE_DICTIONARY_SAMPLE.find(
               (s) => s.word === key || s.word === t.surface || s.readings.includes(key)
             );
             if (sample) {
-              if (sample.level && /^N[1-5]$/i.test(sample.level)) {
-                jlpt = sample.level.toUpperCase();
-              }
-              if (freqBand === 'Uncommon' && sample.priorityTags) {
-                const derived = deriveFrequencyInfo(sample.priorityTags, sample.frequencyRank);
+              explicitLevel = sanitizeLevelForLanguage('ja', sample.level);
+              if (!rank && sample.frequencyRank) rank = sample.frequencyRank;
+              if (sample.priorityTags) {
+                const derived = deriveFrequencyInfo(sample.priorityTags, rank);
                 freqBand = derived.frequencyBand;
                 pBadge = derived.priorityBadge;
               }
               reading = reading || sample.readings[0];
               gloss = gloss || sample.meanings[0];
             }
+          } else {
+            const starterList = STARTER_LEXICONS[pack.id] || [];
+            const sample = starterList.find(
+              (s) =>
+                normalizeLookupKey(s.word, pack.id) === normKey ||
+                normalizeLookupKey(s.word, pack.id) === normSurface
+            );
+            if (sample) {
+              explicitLevel = sanitizeLevelForLanguage(pack.id, sample.level);
+              if (!rank && sample.frequencyRank) rank = sample.frequencyRank;
+              reading = reading || sample.readings?.[0];
+              gloss = gloss || sample.meanings?.[0];
+            }
           }
-
-          metaMap[key] = {
-            jlptLevel: jlpt,
-            frequencyBand: freqBand,
-            priorityBadge: pBadge,
-            reading,
-            gloss,
-          };
         }
-      } catch (err) {
-        console.warn('Failed to load word metadata for stats:', err);
+
+        if (pack.id === 'ja' && !explicitLevel && rank) {
+          explicitLevel = rankToJlptLevel(rank);
+        }
+
+        const resolvedLvl = resolveWordLevel({
+          languageId: pack.id,
+          explicitLevel,
+          frequencyRank: rank,
+          systemInfo: state.systemInfo,
+        });
+
+        const resolvedBand =
+          rank && rank > 0
+            ? deriveBandFromRank(rank)
+            : formatFrequencyBandDisplay(freqBand, rank);
+
+        metaMap[key] = {
+          levelCode: resolvedLvl.level,
+          levelLabel: resolvedLvl.level || state.systemInfo.unrankedLabel,
+          frequencyBand: resolvedBand,
+          priorityBadge: pBadge,
+          reading,
+          gloss,
+        };
       }
 
       if (!isCancelled) {
         setWordMetaMap(metaMap);
-        setIsLoadingMeta(false);
       }
     }
 
@@ -182,7 +301,27 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     return () => {
       isCancelled = true;
     };
-  }, [uniqueWords]);
+  }, [uniqueWords, pack.id]);
+
+  const effectiveSystemInfo = useMemo(() => {
+    return (
+      langLevelState?.systemInfo || {
+        system: pack.levelSystem,
+        systemName: pack.levelSystem.name,
+        hasOfficialList: pack.id === 'ja',
+        isApproximateFrequency: pack.id !== 'ja' && pack.id !== 'zh',
+        unrankedLabel: pack.id === 'ja' ? 'No level' : pack.id === 'zh' ? 'No level list' : 'Not ranked',
+      }
+    );
+  }, [langLevelState, pack]);
+
+  const orderedLevels = useMemo(
+    () =>
+      effectiveSystemInfo.system.levels
+        .slice()
+        .sort((a, b) => a.rankOrder - b.rankOrder),
+    [effectiveSystemInfo]
+  );
 
   // Aggregate statistics
   const stats = useMemo(() => {
@@ -190,14 +329,13 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     let learningCount = 0;
     let newCount = 0;
 
-    const jlptCounts: Record<string, number> = {
-      N5: 0,
-      N4: 0,
-      N3: 0,
-      N2: 0,
-      N1: 0,
-      'No level': 0,
-    };
+    const levelCounts: Record<string, number> = {};
+    for (const lvl of orderedLevels) {
+      levelCounts[lvl.code] = 0;
+    }
+    const unrankedKey = effectiveSystemInfo.unrankedLabel;
+    levelCounts[unrankedKey] = 0;
+    let unrankedCount = 0;
 
     const freqCounts: Record<string, number> = {
       'Top 500': 0,
@@ -205,7 +343,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
       'Top 2,500': 0,
       'Top 5,000': 0,
       'Top 10,000+': 0,
-      Uncommon: 0,
+      [NO_FREQUENCY_DATA_LABEL]: 0,
     };
 
     const unknownList: { token: Token; meta: WordMeta }[] = [];
@@ -213,9 +351,10 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     for (const t of uniqueWords) {
       const key = t.baseForm || t.surface;
       const status: WordStatusType = wordStatuses[key] || 'new';
-      const meta = wordMetaMap[key] || {
-        jlptLevel: 'No level',
-        frequencyBand: 'Uncommon',
+      const meta: WordMeta = wordMetaMap[key] || {
+        levelCode: undefined,
+        levelLabel: unrankedKey,
+        frequencyBand: NO_FREQUENCY_DATA_LABEL,
         reading: t.reading,
       };
 
@@ -229,14 +368,15 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
         unknownList.push({ token: t, meta });
       }
 
-      // JLPT counts
-      if (jlptCounts[meta.jlptLevel] !== undefined) {
-        jlptCounts[meta.jlptLevel]++;
+      if (meta.levelCode && levelCounts[meta.levelCode] !== undefined) {
+        levelCounts[meta.levelCode]++;
+      } else if (meta.levelCode) {
+        levelCounts[meta.levelCode] = (levelCounts[meta.levelCode] || 0) + 1;
       } else {
-        jlptCounts['No level']++;
+        levelCounts[unrankedKey]++;
+        unrankedCount++;
       }
 
-      // Frequency band categorization
       const band = meta.frequencyBand;
       if (band === 'Top 500') {
         freqCounts['Top 500']++;
@@ -256,7 +396,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
       } else if (band.startsWith('Top ')) {
         freqCounts['Top 10,000+']++;
       } else {
-        freqCounts['Uncommon']++;
+        freqCounts[NO_FREQUENCY_DATA_LABEL]++;
       }
     }
 
@@ -264,17 +404,14 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     const knownPercent = totalUnique > 0 ? Math.round((knownCount / totalUnique) * 100) : 0;
     const learningPercent = totalUnique > 0 ? Math.round((learningCount / totalUnique) * 100) : 0;
 
-    // Estimate difficulty
-    let estimatedDifficulty = 'Beginner (N5)';
-    if (jlptCounts['N1'] > 2 || jlptCounts['N2'] > 5) {
-      estimatedDifficulty = 'Advanced (N2 - N1)';
-    } else if (jlptCounts['N3'] > 3) {
-      estimatedDifficulty = 'Intermediate (N3)';
-    } else if (jlptCounts['N4'] > 4) {
-      estimatedDifficulty = 'Elementary (N4)';
-    } else if (totalUnique > 0) {
-      estimatedDifficulty = 'Beginner (N5)';
-    }
+    const difficultyEstimate = computeTextDifficultyEstimate({
+      languageId: pack.id,
+      levelCounts,
+      totalUniqueWords: totalUnique,
+      unrankedCount,
+      hasInstalledData: langLevelState?.hasInstalledData ?? false,
+      systemInfo: effectiveSystemInfo,
+    });
 
     return {
       totalTokens: tokens.length,
@@ -285,28 +422,18 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
       newCount,
       knownPercent,
       learningPercent,
-      jlptCounts,
+      levelCounts,
+      unrankedKey,
       freqCounts,
-      estimatedDifficulty,
+      difficultyEstimate,
       unknownList,
     };
-  }, [uniqueWords, tokens, wordStatuses, wordMetaMap]);
+  }, [uniqueWords, tokens, wordStatuses, wordMetaMap, orderedLevels, effectiveSystemInfo, pack.id, langLevelState]);
 
-  // Filtered unknown words
   const filteredUnknownList = useMemo(() => {
     if (selectedLevelFilter === 'all') return stats.unknownList;
-    return stats.unknownList.filter((item) => item.meta.jlptLevel === selectedLevelFilter);
+    return stats.unknownList.filter((item) => item.meta.levelLabel === selectedLevelFilter);
   }, [stats.unknownList, selectedLevelFilter]);
-
-  // Color mapping for JLPT levels
-  const jlptColors: Record<string, { bg: string; text: string; bar: string }> = {
-    N5: { bg: 'bg-emerald-100 dark:bg-emerald-950/60', text: 'text-emerald-700 dark:text-emerald-300', bar: 'bg-emerald-500' },
-    N4: { bg: 'bg-sky-100 dark:bg-sky-950/60', text: 'text-sky-700 dark:text-sky-300', bar: 'bg-sky-500' },
-    N3: { bg: 'bg-amber-100 dark:bg-amber-950/60', text: 'text-amber-700 dark:text-amber-300', bar: 'bg-amber-500' },
-    N2: { bg: 'bg-orange-100 dark:bg-orange-950/60', text: 'text-orange-700 dark:text-orange-300', bar: 'bg-orange-500' },
-    N1: { bg: 'bg-rose-100 dark:bg-rose-950/60', text: 'text-rose-700 dark:text-rose-300', bar: 'bg-rose-500' },
-    'No level': { bg: 'bg-slate-100 dark:bg-slate-800', text: 'text-slate-600 dark:text-slate-400', bar: 'bg-slate-400 dark:bg-slate-600' },
-  };
 
   const freqColors: Record<string, string> = {
     'Top 500': 'bg-emerald-500',
@@ -314,7 +441,23 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     'Top 2,500': 'bg-indigo-500',
     'Top 5,000': 'bg-purple-500',
     'Top 10,000+': 'bg-amber-500',
-    Uncommon: 'bg-slate-400 dark:bg-slate-600',
+    [NO_FREQUENCY_DATA_LABEL]: 'bg-slate-400 dark:bg-slate-600',
+  };
+
+  const levelTabLabel = `${effectiveSystemInfo.systemName} Breakdown`;
+  const levelFilterOptions = useMemo(() => {
+    const base = orderedLevels.map((l) => l.code);
+    base.push(stats.unrankedKey);
+    return ['all', ...base];
+  }, [orderedLevels, stats.unrankedKey]);
+
+  const formatFilterChipText = (code: string) => {
+    if (code === 'all') return 'All';
+    if (code === stats.unrankedKey) return code;
+    if (/^[1-6]$/.test(code) && !isJapanese && pack.id !== 'zh') {
+      return `${code} (${getShortLevelLabel(pack.id, code)})`;
+    }
+    return code;
   };
 
   return (
@@ -331,7 +474,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                 Text Comprehension & Vocabulary Stats
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate max-w-xs sm:max-w-md">
-                {documentTitle}
+                {pack.flagEmoji} {pack.name} · {documentTitle}
               </p>
             </div>
           </div>
@@ -345,10 +488,10 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex border-b border-slate-200 dark:border-slate-800 px-5 pt-3 bg-white dark:bg-slate-900 shrink-0 gap-2">
+        <div className="flex border-b border-slate-200 dark:border-slate-800 px-5 pt-3 bg-white dark:bg-slate-900 shrink-0 gap-2 overflow-x-auto">
           <button
             onClick={() => setActiveTab('overview')}
-            className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 ${
+            className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap ${
               activeTab === 'overview'
                 ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
                 : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -357,20 +500,22 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
             <PieChart className="w-3.5 h-3.5" />
             Overview & Status
           </button>
-          <button
-            onClick={() => setActiveTab('jlpt')}
-            className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 ${
-              activeTab === 'jlpt'
-                ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
-                : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            <Award className="w-3.5 h-3.5 text-amber-500" />
-            JLPT Level Breakdown
-          </button>
+          {showLevels && (
+            <button
+              onClick={() => setActiveTab('level')}
+              className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'level'
+                  ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <Award className="w-3.5 h-3.5 text-amber-500" />
+              {levelTabLabel}
+            </button>
+          )}
           <button
             onClick={() => setActiveTab('frequency')}
-            className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 ${
+            className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap ${
               activeTab === 'frequency'
                 ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
                 : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
@@ -379,17 +524,19 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
             <BarChart3 className="w-3.5 h-3.5 text-teal-500" />
             Frequency Bands
           </button>
-          <button
-            onClick={() => setActiveTab('kanji')}
-            className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 ${
-              activeTab === 'kanji'
-                ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
-                : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-purple-500" />
-            Kanji by Level ({kanjiStats.totalUnique})
-          </button>
+          {isJapanese && (
+            <button
+              onClick={() => setActiveTab('kanji')}
+              className={`pb-2.5 px-3 text-xs font-bold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'kanji'
+                  ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400'
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-purple-500" />
+              Kanji by Level ({kanjiStats.totalUnique})
+            </button>
+          )}
         </div>
 
         {/* Content Body */}
@@ -424,7 +571,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
               <div className="space-y-0.5">
                 <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Vocabulary Known</div>
                 <div className="text-base font-bold text-slate-900 dark:text-white">
-                  {stats.knownCount} / {stats.totalUnique} words
+                  {stats.knownCount} / {stats.totalUnique} words ({stats.knownPercent}%)
                 </div>
                 <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
                   {stats.knownPercent >= 95
@@ -442,13 +589,22 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                 <Award className="w-7 h-7" />
               </div>
               <div className="space-y-0.5">
-                <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Difficulty Estimate</div>
+                <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Difficulty Estimate ({effectiveSystemInfo.systemName})
+                </div>
                 <div className="text-base font-bold text-slate-900 dark:text-white">
-                  {stats.estimatedDifficulty}
+                  {stats.difficultyEstimate.label}
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {stats.totalWords} total word occurrences ({stats.totalUnique} unique)
+                  {stats.difficultyEstimate.hasData && stats.difficultyEstimate.coveredPercent > 0
+                    ? `${stats.difficultyEstimate.coveredPercent}% of unique words at or below this level · ${stats.knownPercent}% known`
+                    : `${stats.totalWords} total occurrences (${stats.totalUnique} unique) · ${stats.knownPercent}% known`}
                 </div>
+                {effectiveSystemInfo.isApproximateFrequency && stats.difficultyEstimate.hasData && (
+                  <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                    {FREQUENCY_LEVEL_DISCLAIMER}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -501,29 +657,42 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                 </div>
               </div>
 
-              {/* Quick Summary of JLPT & Frequency */}
+              {/* Quick Summary of Level & Frequency */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
-                  <span className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                    <Award className="w-4 h-4 text-amber-500" />
-                    JLPT Level Summary
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(['N5', 'N4', 'N3', 'N2', 'N1', 'No level'] as const).map((lvl) => {
-                      const count = stats.jlptCounts[lvl] || 0;
-                      if (count === 0) return null;
-                      const conf = jlptColors[lvl];
-                      return (
-                        <span
-                          key={lvl}
-                          className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border border-slate-200 dark:border-slate-700 ${conf.bg} ${conf.text}`}
-                        >
-                          {lvl}: {count}
-                        </span>
-                      );
-                    })}
+                {showLevels && (
+                  <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+                    <span className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <Award className="w-4 h-4 text-amber-500" />
+                      {effectiveSystemInfo.systemName} Summary
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[...orderedLevels.map((l) => l.code), stats.unrankedKey].map((lvl) => {
+                        const count = stats.levelCounts[lvl] || 0;
+                        if (count === 0) return null;
+                        const pres =
+                          lvl === stats.unrankedKey
+                            ? null
+                            : getLevelBadgePresentation(pack.id, lvl);
+                        return (
+                          <span
+                            key={lvl}
+                            className={`px-2 py-0.5 rounded-lg text-[11px] font-bold ${
+                              pres?.pillClass ||
+                              'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {pres ? pres.badgeText : lvl}: {count}
+                          </span>
+                        );
+                      })}
+                    </div>
+                    {effectiveSystemInfo.isApproximateFrequency && (
+                      <p className="text-[10px] text-slate-400 dark:text-slate-500">
+                        {FREQUENCY_LEVEL_DISCLAIMER}
+                      </p>
+                    )}
                   </div>
-                </div>
+                )}
 
                 <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
                   <span className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
@@ -548,25 +717,29 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 2: JLPT BREAKDOWN */}
-          {activeTab === 'jlpt' && (
+          {/* TAB 2: PER-LANGUAGE LEVEL BREAKDOWN */}
+          {showLevels && activeTab === 'level' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
                   <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                    Breakdown by JLPT Level
+                    Breakdown by {effectiveSystemInfo.systemName}
                   </h4>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Distribution of unique vocabulary across official JLPT levels (N5 beginner to N1 advanced).
+                    {effectiveSystemInfo.isApproximateFrequency
+                      ? FREQUENCY_LEVEL_DISCLAIMER
+                      : `Distribution of unique ${pack.name} vocabulary across ${effectiveSystemInfo.systemName} levels.`}
                   </p>
                 </div>
               </div>
 
               <div className="space-y-3">
-                {(['N5', 'N4', 'N3', 'N2', 'N1', 'No level'] as const).map((lvl) => {
-                  const count = stats.jlptCounts[lvl] || 0;
+                {[...orderedLevels.map((l) => l.code), stats.unrankedKey].map((lvl) => {
+                  const count = stats.levelCounts[lvl] || 0;
                   const pct = stats.totalUnique > 0 ? Math.round((count / stats.totalUnique) * 100) : 0;
-                  const conf = jlptColors[lvl];
+                  const isUnranked = lvl === stats.unrankedKey;
+                  const pres = isUnranked ? null : getLevelBadgePresentation(pack.id, lvl);
+                  const levelObj = orderedLevels.find((o) => o.code === lvl);
 
                   return (
                     <div
@@ -576,22 +749,15 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                       <div className="flex items-center justify-between text-xs">
                         <div className="flex items-center gap-2">
                           <span
-                            className={`font-black px-2 py-0.5 rounded-lg text-[11px] ${conf.bg} ${conf.text}`}
+                            className={`font-black px-2 py-0.5 rounded-lg text-[11px] ${
+                              pres?.pillClass ||
+                              'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
+                            }`}
                           >
                             {lvl}
                           </span>
                           <span className="font-semibold text-slate-700 dark:text-slate-300">
-                            {lvl === 'N5'
-                              ? 'Beginner'
-                              : lvl === 'N4'
-                              ? 'Elementary'
-                              : lvl === 'N3'
-                              ? 'Intermediate'
-                              : lvl === 'N2'
-                              ? 'Pre-Advanced'
-                              : lvl === 'N1'
-                              ? 'Advanced'
-                              : 'Uncategorized / No level'}
+                            {isUnranked ? stats.unrankedKey : levelObj?.label || getShortLevelLabel(pack.id, lvl)}
                           </span>
                         </div>
                         <div className="font-mono text-slate-600 dark:text-slate-400">
@@ -602,7 +768,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                       <div className="h-2 w-full bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
                         <div
                           style={{ width: `${pct}%` }}
-                          className={`h-full ${conf.bar} transition-all duration-300`}
+                          className={`h-full ${pres?.barClass || 'bg-slate-400 dark:bg-slate-600'} transition-all duration-300`}
                         />
                       </div>
                     </div>
@@ -620,7 +786,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                   Breakdown by Frequency Band
                 </h4>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Calculated from JMdict priority corpus tags (news1/2, ichi1/2, nfXX) and imported frequency lists.
+                  Calculated from installed {pack.name} dictionary ranks and frequency lists.
                 </p>
               </div>
 
@@ -650,7 +816,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                               ? 'Broad reading vocabulary'
                               : band === 'Top 10,000+'
                               ? 'Specific or literary vocabulary'
-                              : 'Low frequency / rare expressions'}
+                              : 'Not found in installed frequency lists'}
                           </span>
                         </div>
                         <div className="font-mono text-slate-600 dark:text-slate-400">
@@ -671,8 +837,8 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 4: KANJI BY LEVEL BREAKDOWN */}
-          {activeTab === 'kanji' && (
+          {/* TAB 4: KANJI BY LEVEL BREAKDOWN (JAPANESE ONLY) */}
+          {isJapanese && activeTab === 'kanji' && (
             <div className="space-y-5">
               <div>
                 <h4 className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
@@ -686,13 +852,12 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                 </p>
               </div>
 
-              {/* Levels bars N5 to N1 */}
               <div className="space-y-3">
                 {(['N5', 'N4', 'N3', 'N2', 'N1'] as const).map((lvl) => {
                   const chars = kanjiStats.kanjiByLevel[lvl] || [];
                   const count = chars.length;
                   const pct = kanjiStats.totalUnique > 0 ? Math.round((count / kanjiStats.totalUnique) * 100) : 0;
-                  const conf = jlptColors[lvl];
+                  const pres = getLevelBadgePresentation('ja', lvl);
 
                   return (
                     <div
@@ -701,19 +866,11 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                     >
                       <div className="flex items-center justify-between text-xs">
                         <div className="flex items-center gap-2">
-                          <span className={`font-black px-2 py-0.5 rounded-lg text-[11px] ${conf.bg} ${conf.text}`}>
+                          <span className={`font-black px-2 py-0.5 rounded-lg text-[11px] ${pres?.pillClass || ''}`}>
                             {lvl}
                           </span>
                           <span className="font-semibold text-slate-700 dark:text-slate-300">
-                            {lvl === 'N5'
-                              ? 'Beginner'
-                              : lvl === 'N4'
-                              ? 'Elementary'
-                              : lvl === 'N3'
-                              ? 'Intermediate'
-                              : lvl === 'N2'
-                              ? 'Pre-Advanced'
-                              : 'Advanced'}
+                            {getShortLevelLabel('ja', lvl)}
                           </span>
                         </div>
                         <div className="font-mono text-slate-600 dark:text-slate-400">
@@ -722,7 +879,7 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                       </div>
 
                       <div className="h-2 w-full bg-slate-200 dark:bg-slate-700 rounded-full overflow-hidden">
-                        <div style={{ width: `${pct}%` }} className={`h-full ${conf.bar} transition-all duration-300`} />
+                        <div style={{ width: `${pct}%` }} className={`h-full ${pres?.barClass || 'bg-indigo-500'} transition-all duration-300`} />
                       </div>
 
                       {chars.length > 0 && (
@@ -743,7 +900,6 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                 })}
               </div>
 
-              {/* Unlisted Kanji Section (counted and listed separately) */}
               <div className="p-4 rounded-2xl border border-dashed border-amber-300 dark:border-amber-800 bg-amber-50/40 dark:bg-amber-950/20 space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
                   <div className="flex items-center gap-2">
@@ -788,39 +944,41 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                 Unknown & Learning Words ({filteredUnknownList.length})
               </h4>
 
-              {/* Level Filter Chips */}
-              <div className="flex items-center gap-1 overflow-x-auto text-[11px]">
-                <span className="text-slate-400 flex items-center gap-0.5 mr-1">
-                  <Filter className="w-3 h-3" /> Filter:
-                </span>
-                {['all', 'N5', 'N4', 'N3', 'N2', 'N1', 'No level'].map((lvl) => (
-                  <button
-                    key={lvl}
-                    onClick={() => setSelectedLevelFilter(lvl)}
-                    className={`px-2 py-0.5 rounded-lg font-semibold transition ${
-                      selectedLevelFilter === lvl
-                        ? 'bg-indigo-600 text-white'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200'
-                    }`}
-                  >
-                    {lvl === 'all' ? 'All' : lvl}
-                  </button>
-                ))}
-              </div>
+              {showLevels && (
+                <div className="flex items-center gap-1 overflow-x-auto text-[11px] flex-wrap">
+                  <span className="text-slate-400 flex items-center gap-0.5 mr-1">
+                    <Filter className="w-3 h-3" /> Filter:
+                  </span>
+                  {levelFilterOptions.map((lvl) => (
+                    <button
+                      key={lvl}
+                      onClick={() => setSelectedLevelFilter(lvl)}
+                      className={`px-2 py-0.5 rounded-lg font-semibold transition whitespace-nowrap ${
+                        selectedLevelFilter === lvl
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200'
+                      }`}
+                    >
+                      {formatFilterChipText(lvl)}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {filteredUnknownList.length === 0 ? (
               <div className="p-6 text-center rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300 text-xs">
                 {selectedLevelFilter === 'all'
-                  ? '🎉 Excellent! All words in this text are marked as known.'
+                  ? 'All words in this text are marked as known.'
                   : `No unknown words found for level ${selectedLevelFilter}.`}
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
                 {filteredUnknownList.map(({ token, meta }) => {
                   const key = token.baseForm || token.surface;
-                  const isLearning = wordStatuses[key] === 'learning';
-                  const conf = jlptColors[meta.jlptLevel] || jlptColors['No level'];
+                  const pres = meta.levelCode
+                    ? getLevelBadgePresentation(pack.id, meta.levelCode)
+                    : null;
 
                   return (
                     <div
@@ -842,11 +1000,16 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
                         </div>
 
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
-                          <span
-                            className={`px-1.5 py-0.2 rounded font-bold text-[10px] ${conf.bg} ${conf.text}`}
-                          >
-                            {meta.jlptLevel}
-                          </span>
+                          {showLevels && (
+                            <span
+                              className={`px-1.5 py-0.2 rounded font-bold text-[10px] ${
+                                pres?.pillClass ||
+                                'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {pres ? pres.badgeText : meta.levelLabel}
+                            </span>
+                          )}
                           <span className="px-1.5 py-0.2 rounded font-mono text-[10px] bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300">
                             {meta.frequencyBand}
                           </span>
@@ -892,4 +1055,3 @@ export const TextStatsModal: React.FC<TextStatsModalProps> = ({
     </div>
   );
 };
-

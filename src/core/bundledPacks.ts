@@ -21,6 +21,7 @@ import {
   SINGLE_KANJI_REGEX,
 } from '../packs/japanese/kanjiListParser';
 import { invalidateMandarinLexiconCache } from '../packs/multilingualPack';
+import { invalidateLanguageLevelStateCache } from './levelSystems';
 import { mapFrequencyRankToLevel } from './languagePack';
 import { logEvent } from './eventLogger';
 import {
@@ -1412,6 +1413,7 @@ async function importDictBundle(
   if (pack.languageId === 'zh') {
     invalidateMandarinLexiconCache();
   }
+  invalidateLanguageLevelStateCache(pack.languageId);
 
   const now = Date.now();
   const impRecord: ImportRecord = {
@@ -1863,6 +1865,7 @@ async function importFrequencyBundle(
     warning: detected.mismatchWarning,
   });
 
+  invalidateLanguageLevelStateCache(pack.languageId);
   return dedupedRows.length;
 }
 

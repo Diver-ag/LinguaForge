@@ -57,7 +57,7 @@ export function deriveFrequencyInfo(tags: string[] = [], customRank?: number): {
     }
   }
 
-  let band = 'Uncommon';
+  let band = 'No frequency data';
   let rank: number | undefined = customRank;
 
   if (customRank && customRank > 0) {
@@ -72,12 +72,12 @@ export function deriveFrequencyInfo(tags: string[] = [], customRank?: number): {
   } else if (tags.includes('news2') || tags.includes('ichi2') || score > 0) {
     band = 'Common';
   } else {
-    band = 'Uncommon';
+    band = 'No frequency data';
   }
 
   const priorityBadge = relevantTags.length > 0
     ? `Common (${relevantTags.join(', ')})`
-    : 'Uncommon';
+    : 'No frequency data';
 
   return {
     priorityScore: score,

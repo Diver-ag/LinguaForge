@@ -56,15 +56,15 @@ async function runTests() {
 
   const expectedMeta: Record<string, { native: string; tts: string; levelName: string; ruby: boolean }> = {
     ja: { native: '日本語', tts: 'ja-JP', levelName: 'JLPT', ruby: true },
-    de: { native: 'Deutsch', tts: 'de-DE', levelName: 'CEFR', ruby: false },
-    fr: { native: 'Français', tts: 'fr-FR', levelName: 'CEFR', ruby: false },
-    it: { native: 'Italiano', tts: 'it-IT', levelName: 'CEFR', ruby: false },
-    pt: { native: 'Português', tts: 'pt-BR', levelName: 'CEFR', ruby: false },
-    tr: { native: 'Türkçe', tts: 'tr-TR', levelName: 'CEFR', ruby: false },
-    nl: { native: 'Nederlands', tts: 'nl-NL', levelName: 'CEFR', ruby: false },
-    ko: { native: '한국어', tts: 'ko-KR', levelName: 'TOPIK', ruby: false },
+    de: { native: 'Deutsch', tts: 'de-DE', levelName: 'Frequency levels', ruby: false },
+    fr: { native: 'Français', tts: 'fr-FR', levelName: 'Frequency levels', ruby: false },
+    it: { native: 'Italiano', tts: 'it-IT', levelName: 'Frequency levels', ruby: false },
+    pt: { native: 'Português', tts: 'pt-BR', levelName: 'Frequency levels', ruby: false },
+    tr: { native: 'Türkçe', tts: 'tr-TR', levelName: 'Frequency levels', ruby: false },
+    nl: { native: 'Nederlands', tts: 'nl-NL', levelName: 'Frequency levels', ruby: false },
+    ko: { native: '한국어', tts: 'ko-KR', levelName: 'Frequency levels', ruby: false },
     zh: { native: '中文', tts: 'zh-CN', levelName: 'HSK', ruby: true },
-    es: { native: 'Español', tts: 'es-ES', levelName: 'CEFR', ruby: false },
+    es: { native: 'Español', tts: 'es-ES', levelName: 'Frequency levels', ruby: false },
   };
 
   for (const [langId, exp] of Object.entries(expectedMeta)) {
@@ -378,10 +378,10 @@ async function runTests() {
     resolveManifestPackUrl({ file: 'zh.json.gz', version: '2.1.0' }, DEFAULT_PACK_MANIFEST_URL),
     'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/zh.json.gz'
   );
-  assert.equal(mapFrequencyRankToLevel('de', 800), 'A1');
-  assert.equal(mapFrequencyRankToLevel('de', 1500), 'A2');
-  assert.equal(mapFrequencyRankToLevel('zh', 900), 'HSK 1');
-  assert.equal(mapFrequencyRankToLevel('ko', 4500), 'TOPIK 3');
+  assert.equal(mapFrequencyRankToLevel('de', 800), '1');
+  assert.equal(mapFrequencyRankToLevel('de', 1500), '2');
+  assert.equal(mapFrequencyRankToLevel('zh', 900), undefined);
+  assert.equal(mapFrequencyRankToLevel('ko', 4500), '4');
 
   const compactZhV2PackJson = JSON.stringify({
     entries: [

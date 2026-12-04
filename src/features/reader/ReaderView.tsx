@@ -14,6 +14,15 @@ import { JAPANESE_DICTIONARY_SAMPLE } from '../../packs/japanese/dictionaryData'
 import { PROTECTED_JA_GRAMMAR_TOKENS } from '../../packs/japanese/deinflector';
 import { buildKoreanRomanizationSegments } from '../../packs/multilingualPack';
 import { formatPinyinReading } from '../../core/pinyinUtils';
+import { collectNormalizedForms, normalizeLookupKey } from '../../core/textNormalize';
+import {
+  getLanguageLevelState,
+  getLevelBadgePresentation,
+  rankToJlptLevel,
+  resolveWordLevel,
+  sanitizeLevelForLanguage,
+} from '../../core/levelSystems';
+import { STARTER_LEXICONS } from '../../packs/starterData';
 import {
   BookOpen,
   ArrowLeft,
@@ -42,23 +51,28 @@ export const ReaderView: React.FC = () => {
     zhToneColors,
     koRomanizationMode,
     colorCodingEnabled,
-    jlptUnderlineEnabled,
+    showLevelsByLang,
+    colorByLevelByLang,
     fontSize,
     setFuriganaMode,
     setZhPinyinMode,
     setKoRomanizationMode,
     setFontSize,
+    loadWordStatuses,
     recordLookup,
     setActiveDocument,
   } = useAppStore();
 
-  const pack = useMemo(() => getLanguagePack(activeLanguageId), [activeLanguageId]);
+  const docLanguageId = activeDocument?.languageId || activeLanguageId;
+  const pack = useMemo(() => getLanguagePack(docLanguageId), [docLanguageId]);
   const supportsRuby = packSupportsRuby(pack);
+  const showLevels = showLevelsByLang[docLanguageId] !== false;
+  const colorByLevel = showLevels && colorByLevelByLang[docLanguageId] === true;
 
   // Loading & token states
   const [tokens, setTokens] = useState<Token[]>([]);
   const [isTokenizing, setIsTokenizing] = useState(false);
-  const [wordJlptLevels, setWordJlptLevels] = useState<Record<string, string>>({});
+  const [wordLevels, setWordLevels] = useState<Record<string, string>>({});
 
   // Popup & active token state
   const [activeToken, setActiveToken] = useState<Token | null>(null);
@@ -129,41 +143,96 @@ export const ReaderView: React.FC = () => {
     };
   }, [activeDocument, pack]);
 
-  // Resolve JLPT levels for unique words in Japanese documents
+  // Keep word statuses aligned with the open document's language
+  useEffect(() => {
+    if (docLanguageId && docLanguageId !== activeLanguageId) {
+      loadWordStatuses(docLanguageId);
+    }
+  }, [docLanguageId, activeLanguageId, loadWordStatuses]);
+
+  // Resolve levels for unique words in the open document's language (when level coloring is enabled)
   useEffect(() => {
     let isCancelled = false;
-    async function resolveWordLevels() {
-      if (activeLanguageId !== 'ja') {
-        setWordJlptLevels({});
+    async function resolveDocumentWordLevels() {
+      if (!colorByLevel || !tokens || tokens.length === 0) {
+        setWordLevels({});
         return;
       }
-      if (!tokens || tokens.length === 0) return;
-      const uniqueKeys = Array.from(
-        new Set(tokens.filter((t) => t.isWord).map((t) => t.baseForm || t.surface))
+
+      const uniqueTerms = Array.from(
+        new Set(
+          tokens
+            .filter((t) => t.isWord)
+            .flatMap((t) => [t.baseForm || t.surface, t.surface])
+            .filter(Boolean)
+        )
       );
-      if (uniqueKeys.length === 0) return;
-
-      const map: Record<string, string> = {};
-      const queryKeys: string[] = [];
-
-      for (const w of uniqueKeys) {
-        const pInfo = PROTECTED_JA_GRAMMAR_TOKENS[w];
-        if (pInfo) {
-          map[w] = pInfo.level;
-        } else {
-          queryKeys.push(w);
-        }
+      if (uniqueTerms.length === 0) {
+        setWordLevels({});
+        return;
       }
 
-      if (queryKeys.length > 0) {
+      const langState = await getLanguageLevelState(docLanguageId);
+      const map: Record<string, string> = {};
+      const normToRank = new Map<string, number>();
+      const normToExplicit = new Map<string, string>();
+      const queryTerms: string[] = [];
+
+      for (const w of uniqueTerms) {
+        if (docLanguageId === 'ja') {
+          const pInfo = PROTECTED_JA_GRAMMAR_TOKENS[w];
+          if (pInfo) {
+            map[w] = pInfo.level;
+            continue;
+          }
+        }
+        queryTerms.push(w);
+      }
+
+      const normKeys = Array.from(
+        new Set(queryTerms.map((w) => normalizeLookupKey(w, docLanguageId)).filter(Boolean))
+      );
+
+      if (normKeys.length > 0) {
         try {
-          const matches = await db.jmdictEntries.where('forms').anyOf(queryKeys).toArray();
-          for (const entry of matches) {
-            if (entry.jlptLevel && /^N[1-5]$/i.test(entry.jlptLevel)) {
-              const cleanLvl = entry.jlptLevel.toUpperCase();
-              for (const f of entry.forms) {
-                if (!PROTECTED_JA_GRAMMAR_TOKENS[f] && !map[f]) {
-                  map[f] = cleanLvl;
+          const freqIds = normKeys.map((k) => `${docLanguageId}:${k}`);
+          const freqRows = await db.frequencyEntries.bulkGet(freqIds);
+          for (let i = 0; i < normKeys.length; i++) {
+            const row = freqRows[i];
+            if (row && typeof row.rank === 'number' && row.rank > 0) {
+              normToRank.set(normKeys[i], row.rank);
+            }
+          }
+        } catch {
+          // ignore DB errors
+        }
+
+        try {
+          const forms = collectNormalizedForms(queryTerms, docLanguageId);
+          if (forms.length > 0) {
+            const matches = await db.jmdictEntries
+              .where('forms')
+              .anyOf(forms)
+              .filter(
+                (r) =>
+                  (r.languageCode || 'ja') === docLanguageId && !r.kinds?.includes('sentences')
+              )
+              .toArray();
+            for (const entry of matches) {
+              const cleanLvl = sanitizeLevelForLanguage(docLanguageId, entry.jlptLevel);
+              const rank =
+                typeof entry.frequencyRank === 'number' && entry.frequencyRank > 0
+                  ? entry.frequencyRank
+                  : undefined;
+              const entryForms = [entry.primaryWord, ...(entry.forms || [])];
+              for (const f of entryForms) {
+                const fk = normalizeLookupKey(f, docLanguageId);
+                if (!fk) continue;
+                if (cleanLvl && !normToExplicit.has(fk)) {
+                  normToExplicit.set(fk, cleanLvl);
+                }
+                if (rank && (!normToRank.has(fk) || rank < (normToRank.get(fk) || Infinity))) {
+                  normToRank.set(fk, rank);
                 }
               }
             }
@@ -173,26 +242,49 @@ export const ReaderView: React.FC = () => {
         }
       }
 
-      // Fallback to sample dictionary for remaining
-      for (const w of queryKeys) {
-        if (!map[w]) {
-          const sample = JAPANESE_DICTIONARY_SAMPLE.find((e) => e.word === w || e.readings.includes(w));
-          if (sample?.level && /^N[1-5]$/i.test(sample.level)) {
-            map[w] = sample.level.toUpperCase();
-          }
+      // Language-matched sample/starter fallback only
+      if (docLanguageId === 'ja') {
+        for (const s of JAPANESE_DICTIONARY_SAMPLE) {
+          const sk = normalizeLookupKey(s.word, 'ja');
+          if (s.level && sk && !normToExplicit.has(sk)) normToExplicit.set(sk, s.level);
+          if (s.frequencyRank && sk && !normToRank.has(sk)) normToRank.set(sk, s.frequencyRank);
+        }
+      } else {
+        for (const s of STARTER_LEXICONS[docLanguageId] || []) {
+          const sk = normalizeLookupKey(s.word, docLanguageId);
+          const cleanLvl = sanitizeLevelForLanguage(docLanguageId, s.level);
+          if (cleanLvl && sk && !normToExplicit.has(sk)) normToExplicit.set(sk, cleanLvl);
+          if (s.frequencyRank && sk && !normToRank.has(sk)) normToRank.set(sk, s.frequencyRank);
+        }
+      }
+
+      for (const w of queryTerms) {
+        if (map[w]) continue;
+        const nk = normalizeLookupKey(w, docLanguageId);
+        const explicitLvl =
+          normToExplicit.get(nk) ||
+          (docLanguageId === 'ja' ? rankToJlptLevel(normToRank.get(nk)) : undefined);
+        const resolved = resolveWordLevel({
+          languageId: docLanguageId,
+          explicitLevel: explicitLvl,
+          frequencyRank: normToRank.get(nk),
+          systemInfo: langState.systemInfo,
+        });
+        if (resolved.level) {
+          map[w] = resolved.level;
         }
       }
 
       if (!isCancelled) {
-        setWordJlptLevels(map);
+        setWordLevels(map);
       }
     }
 
-    resolveWordLevels();
+    resolveDocumentWordLevels();
     return () => {
       isCancelled = true;
     };
-  }, [tokens, activeLanguageId]);
+  }, [tokens, docLanguageId, colorByLevel]);
 
   // Helper to extract surrounding sentence
   const extractSurroundingSentence = useCallback((fullText: string, charIndex: number): string => {
@@ -380,7 +472,7 @@ export const ReaderView: React.FC = () => {
     if (!selectedPhrase) return;
     try {
       await addCardsForWord({
-        languageId: activeLanguageId,
+        languageId: docLanguageId,
         cardTypes: ['word_to_meaning'],
         word: selectedPhrase,
         lemma: selectedPhrase,
@@ -419,8 +511,8 @@ export const ReaderView: React.FC = () => {
 
   // Font sizing classes with generous line-height so readings above words never overlap the line above
   const hasVisibleReadingAbove =
-    (activeLanguageId === 'ko' && koRomanizationMode === 'rr') ||
-    (activeLanguageId === 'zh' && zhPinyinMode !== 'off');
+    (docLanguageId === 'ko' && koRomanizationMode === 'rr') ||
+    (docLanguageId === 'zh' && zhPinyinMode !== 'off');
   const fontClass =
     fontSize === 'sm'
       ? hasVisibleReadingAbove
@@ -595,7 +687,7 @@ export const ReaderView: React.FC = () => {
                 </div>
               )}
 
-              {activeLanguageId === 'ja' && getTokenizerWarning() && (
+              {docLanguageId === 'ja' && getTokenizerWarning() && (
                 <div className="flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 px-3.5 py-1.5 rounded-2xl border border-amber-200 dark:border-amber-800 w-full">
                   <div className="flex items-center gap-2 min-w-0">
                     <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
@@ -665,33 +757,27 @@ export const ReaderView: React.FC = () => {
                 const status: WordStatusType = wordStatuses[lemmaOrSurface] || wordStatuses[token.surface] || 'new';
 
                 const isSelected = activeToken?.id === token.id;
-                const tokenJlpt = wordJlptLevels[lemmaOrSurface] || wordJlptLevels[token.surface] || token.level;
+                const tokenLevel =
+                  wordLevels[lemmaOrSurface] ||
+                  wordLevels[token.surface] ||
+                  sanitizeLevelForLanguage(docLanguageId, token.level);
 
-                // JLPT Level Underline (Japanese only, when enabled via Settings)
-                let jlptUnderlineStyle = '';
-                if (activeLanguageId === 'ja' && jlptUnderlineEnabled && tokenJlpt) {
-                  if (tokenJlpt === 'N5') {
-                    jlptUnderlineStyle = 'underline decoration-emerald-500 decoration-2 underline-offset-4';
-                  } else if (tokenJlpt === 'N4') {
-                    jlptUnderlineStyle = 'underline decoration-sky-500 decoration-2 underline-offset-4';
-                  } else if (tokenJlpt === 'N3') {
-                    jlptUnderlineStyle = 'underline decoration-amber-500 decoration-2 underline-offset-4';
-                  } else if (tokenJlpt === 'N2') {
-                    jlptUnderlineStyle = 'underline decoration-orange-500 decoration-2 underline-offset-4';
-                  } else if (tokenJlpt === 'N1') {
-                    jlptUnderlineStyle = 'underline decoration-rose-500 decoration-2 underline-offset-4';
-                  }
+                // Per-language word-level underline coloring (when enabled via Settings -> Study)
+                let levelUnderlineStyle = '';
+                if (colorByLevel && tokenLevel) {
+                  levelUnderlineStyle =
+                    getLevelBadgePresentation(docLanguageId, tokenLevel)?.underlineClass || '';
                 }
 
                 // Status highlighting (Known / Learning / Ignored / New)
                 let statusStyle = '';
-                if (jlptUnderlineStyle) {
+                if (levelUnderlineStyle) {
                   if (status === 'learning') {
-                    statusStyle = `${jlptUnderlineStyle} bg-[var(--reader-highlight-learning)] text-[var(--text)]`;
+                    statusStyle = `${levelUnderlineStyle} bg-[var(--reader-highlight-learning)] text-[var(--text)]`;
                   } else if (status === 'ignored') {
                     statusStyle = 'text-[var(--text-muted)] line-through';
                   } else {
-                    statusStyle = `${jlptUnderlineStyle} text-[var(--text)]`;
+                    statusStyle = `${levelUnderlineStyle} text-[var(--text)]`;
                   }
                 } else if (colorCodingEnabled) {
                   if (status === 'known') {

@@ -24,6 +24,17 @@ import { FuriganaText } from '../../ui/FuriganaText';
 import { ClozeSentenceView } from '../review/HighlightedSentence';
 import { CardEditModal } from './CardEditModal';
 import {
+  FREQUENCY_LEVEL_DISCLAIMER,
+  formatFrequencyBandDisplay,
+  getLanguageLevelState,
+  getLevelBadgePresentation,
+  getLevelSortOrder,
+  resolveLevelsForCards,
+  sanitizeLevelForLanguage,
+  type LanguageLevelState,
+  type ResolvedCardLevel,
+} from '../../core/levelSystems';
+import {
   Layers,
   Search,
   Plus,
@@ -54,44 +65,14 @@ const CARD_TYPE_LABELS: Record<CardType, string> = {
   listening: 'Listening',
 };
 
-const LEVEL_SORT_ORDER: Record<string, number> = {
-  N5: 1,
-  N4: 2,
-  N3: 3,
-  N2: 4,
-  N1: 5,
-  A1: 1,
-  A2: 2,
-  B1: 3,
-  B2: 4,
-  C1: 5,
-  C2: 6,
-  'TOPIK 1': 1,
-  'TOPIK 2': 2,
-  'TOPIK 3': 3,
-  'TOPIK 4': 4,
-  'TOPIK 5': 5,
-  'TOPIK 6': 6,
-  'HSK 1': 1,
-  'HSK 2': 2,
-  'HSK 3': 3,
-  'HSK 4': 4,
-  'HSK 5': 5,
-  'HSK 6': 6,
-};
-
-function getLevelRank(level?: string): number {
-  if (!level) return 999;
-  const upper = level.trim().toUpperCase();
-  return LEVEL_SORT_ORDER[upper] ?? 998;
-}
-
 export const CardsView: React.FC = () => {
   const navigate = useNavigate();
-  const { activeLanguageId, furiganaMode } = useAppStore();
+  const { activeLanguageId, furiganaMode, showLevelsByLang } = useAppStore();
   const pack = getLanguagePack(activeLanguageId);
 
   const [cards, setCards] = useState<CardItem[]>([]);
+  const [resolvedLevels, setResolvedLevels] = useState<Map<string, ResolvedCardLevel>>(new Map());
+  const [langLevelState, setLangLevelState] = useState<LanguageLevelState | null>(null);
   const [decks, setDecks] = useState<DeckWithCount[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -137,12 +118,16 @@ export const CardsView: React.FC = () => {
     setIsLoading(true);
     setError(null);
     try {
-      const [deckList, cardList] = await Promise.all([
+      const [deckList, cardList, levelState] = await Promise.all([
         getDecksWithCounts(activeLanguageId),
         db.cards.where('languageId').equals(activeLanguageId).toArray(),
+        getLanguageLevelState(activeLanguageId),
       ]);
+      const resolvedMap = await resolveLevelsForCards(cardList);
       setDecks(deckList);
       setCards(cardList);
+      setLangLevelState(levelState);
+      setResolvedLevels(resolvedMap);
 
       const fallbackDeckId = deckList[0]?.id || getDefaultDeckId(activeLanguageId);
       setBulkTargetDeckId((prev) =>
@@ -181,10 +166,14 @@ export const CardsView: React.FC = () => {
   const availableLevels = useMemo(() => {
     const set = new Set<string>();
     for (const c of cards) {
-      if (c.level && c.level.trim()) set.add(c.level.trim());
+      const lvl =
+        resolvedLevels.get(c.id)?.level ?? sanitizeLevelForLanguage(c.languageId, c.level);
+      if (lvl) set.add(lvl);
     }
-    return Array.from(set).sort((a, b) => getLevelRank(a) - getLevelRank(b) || a.localeCompare(b));
-  }, [cards]);
+    return Array.from(set).sort(
+      (a, b) => getLevelSortOrder(activeLanguageId, a) - getLevelSortOrder(activeLanguageId, b) || a.localeCompare(b)
+    );
+  }, [cards, resolvedLevels, activeLanguageId]);
 
   const availableTags = useMemo(() => {
     const set = new Set<string>();
@@ -209,11 +198,13 @@ export const CardsView: React.FC = () => {
     const list = cards.filter((c) => {
       if (deckFilter !== 'all' && c.deckId !== deckFilter) return false;
       if (typeFilter !== 'all' && c.cardType !== typeFilter) return false;
-      if (levelFilter === 'none' && c.level && c.level.trim() !== '') return false;
+      const effectiveLevel =
+        resolvedLevels.get(c.id)?.level ?? sanitizeLevelForLanguage(c.languageId, c.level) ?? '';
+      if (levelFilter === 'none' && effectiveLevel !== '') return false;
       if (
         levelFilter !== 'all' &&
         levelFilter !== 'none' &&
-        (c.level || '').trim().toUpperCase() !== levelFilter.toUpperCase()
+        effectiveLevel.toUpperCase() !== levelFilter.toUpperCase()
       ) {
         return false;
       }
@@ -247,7 +238,11 @@ export const CardsView: React.FC = () => {
         return aKey.localeCompare(bKey);
       }
       if (sortBy === 'level') {
-        const diff = getLevelRank(a.level) - getLevelRank(b.level);
+        const resA = resolvedLevels.get(a.id);
+        const resB = resolvedLevels.get(b.id);
+        const diff =
+          getLevelSortOrder(a.languageId, resA?.level ?? a.level, resA?.frequencyRank) -
+          getLevelSortOrder(b.languageId, resB?.level ?? b.level, resB?.frequencyRank);
         if (diff !== 0) return diff;
         return b.createdAt - a.createdAt;
       }
@@ -257,6 +252,7 @@ export const CardsView: React.FC = () => {
     return list;
   }, [
     cards,
+    resolvedLevels,
     searchQuery,
     deckFilter,
     typeFilter,
@@ -293,7 +289,7 @@ export const CardsView: React.FC = () => {
 
   const ttsSupported = isSpeechSynthesisSupported();
 
-  const handleSpeak = async (text: string, e?: React.MouseEvent) => {
+  const handleSpeak = async (text: string, e?: React.MouseEvent, cardLangId?: string) => {
     e?.stopPropagation();
     if (!text) return;
     if (!ttsSupported) {
@@ -301,9 +297,10 @@ export const CardsView: React.FC = () => {
       return;
     }
     const settings = await getStudySettings();
-    const ttsCode = pack.ttsCode || 'ja-JP';
+    const targetPack = getLanguagePack(cardLangId || activeLanguageId);
+    const ttsCode = targetPack.ttsCode || 'ja-JP';
     const preferredVoiceId =
-      settings.speechVoiceByLang[pack.id] || settings.speechVoiceByLang[ttsCode];
+      settings.speechVoiceByLang[targetPack.id] || settings.speechVoiceByLang[ttsCode];
     speakWithReliability({
       text,
       ttsCode,
@@ -782,13 +779,20 @@ export const CardsView: React.FC = () => {
               aria-label="Filter by level"
               className="min-h-[40px] px-2.5 py-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] text-[var(--text)] text-xs font-medium"
             >
-              <option value="all">Level: All</option>
-              {availableLevels.map((lvl) => (
-                <option key={lvl} value={lvl}>
-                  Level: {lvl}
-                </option>
-              ))}
-              <option value="none">No level</option>
+              <option value="all">
+                {langLevelState?.systemInfo.systemName || pack.levelSystem.name}: All
+              </option>
+              {availableLevels.map((lvl) => {
+                const pres = getLevelBadgePresentation(activeLanguageId, lvl);
+                return (
+                  <option key={lvl} value={lvl}>
+                    {pres ? pres.badgeText : lvl}
+                  </option>
+                );
+              })}
+              <option value="none">
+                {langLevelState?.systemInfo.unrankedLabel || 'Not ranked'}
+              </option>
             </select>
 
             <select
@@ -1102,7 +1106,7 @@ export const CardsView: React.FC = () => {
 
                           <button
                             type="button"
-                            onClick={(e) => handleSpeak(card.word, e)}
+                            onClick={(e) => handleSpeak(card.word, e, card.languageId)}
                             className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-[var(--surface-muted)] transition"
                             aria-label={`Speak ${card.word}`}
                             title="Pronounce"
@@ -1198,18 +1202,49 @@ export const CardsView: React.FC = () => {
                           </span>
                         </>
                       )}
-                      {card.level && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-semibold text-[var(--text-secondary)]">{card.level}</span>
-                        </>
-                      )}
-                      {card.frequencyBand && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{card.frequencyBand}</span>
-                        </>
-                      )}
+                      {(() => {
+                        const cardLangId = card.languageId || activeLanguageId;
+                        const resolved = resolvedLevels.get(card.id);
+                        const showLevel = showLevelsByLang[cardLangId] ?? true;
+                        const badgePres = showLevel
+                          ? resolved?.presentation || getLevelBadgePresentation(cardLangId, card.level)
+                          : null;
+                        const hasFreqInfo = Boolean(
+                          resolved?.frequencyRank ||
+                            (card.frequencyBand && card.frequencyBand.trim())
+                        );
+                        const bandDisplay = hasFreqInfo
+                          ? formatFrequencyBandDisplay(
+                              resolved?.frequencyBand || card.frequencyBand,
+                              resolved?.frequencyRank
+                            )
+                          : '';
+                        return (
+                          <>
+                            {badgePres && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  title={
+                                    resolved?.isApproximateFrequency
+                                      ? FREQUENCY_LEVEL_DISCLAIMER
+                                      : undefined
+                                  }
+                                  className={`px-1.5 py-0.5 rounded font-semibold ${badgePres.pillClass}`}
+                                >
+                                  {badgePres.badgeText}
+                                </span>
+                              </>
+                            )}
+                            {bandDisplay && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{bandDisplay}</span>
+                              </>
+                            )}
+                          </>
+                        );
+                      })()}
                       {card.partOfSpeech && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -1484,7 +1519,7 @@ export const CardsView: React.FC = () => {
         defaultCardType="cloze"
         defaultDeckId={deckFilter !== 'all' ? deckFilter : undefined}
         decks={decks}
-        languageId={activeLanguageId}
+        languageId={editingCard?.languageId || activeLanguageId}
         onClose={() => {
           setEditingCard(null);
           setIsCreatingCloze(false);

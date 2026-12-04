@@ -16,6 +16,12 @@ import { STARTER_SAMPLE_DOCS } from '../../packs/starterData';
 import { parseUploadedFile } from '../reader/fileParsers';
 import { logEvent } from '../../core/eventLogger';
 import {
+  FREQUENCY_LEVEL_DISCLAIMER,
+  estimateDocumentReadingLevel,
+  getLevelBadgePresentation,
+  type DocumentReadingEstimateResult,
+} from '../../core/levelSystems';
+import {
   BookOpen,
   Plus,
   Upload,
@@ -96,10 +102,11 @@ const SAMPLE_DOCS: Omit<DocumentItem, 'id'>[] = [
 
 export const LibraryView: React.FC = () => {
   const navigate = useNavigate();
-  const { activeLanguageId, setActiveDocument } = useAppStore();
+  const { activeLanguageId, setActiveDocument, showLevelsByLang } = useAppStore();
   const pack = getLanguagePack(activeLanguageId);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [docEstimates, setDocEstimates] = useState<Record<number, DocumentReadingEstimateResult>>({});
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoading, setIsLoading] = useState(true);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -234,6 +241,34 @@ export const LibraryView: React.FC = () => {
       }
     });
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (documents.length === 0) {
+      setDocEstimates({});
+      return;
+    }
+
+    (async () => {
+      const next: Record<number, DocumentReadingEstimateResult> = {};
+      for (const doc of documents) {
+        if (cancelled) return;
+        if (doc.id === undefined) continue;
+        try {
+          next[doc.id] = await estimateDocumentReadingLevel(doc);
+        } catch {
+          // Ignore estimate failures on individual documents
+        }
+      }
+      if (!cancelled) {
+        setDocEstimates(next);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [documents]);
 
   const handleOpenDoc = (doc: DocumentItem) => {
     setActiveDocument(doc);
@@ -509,6 +544,11 @@ export const LibraryView: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredDocs.map((doc) => {
               const preview = doc.content.slice(0, 120).replace(/\n+/g, ' ');
+              const docLangId = doc.languageId || activeLanguageId;
+              const showDocLevel = showLevelsByLang[docLangId] ?? true;
+              const est = doc.id !== undefined ? docEstimates[doc.id] : undefined;
+              const estPresentation =
+                est?.levelCode ? getLevelBadgePresentation(docLangId, est.levelCode) : null;
 
               return (
                 <div
@@ -533,6 +573,21 @@ export const LibraryView: React.FC = () => {
                     <h3 className="font-bold text-base text-[var(--text)] group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition line-clamp-2">
                       {doc.title}
                     </h3>
+
+                    {showDocLevel && est && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          title={est.isApproximateFrequency ? FREQUENCY_LEVEL_DISCLAIMER : undefined}
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
+                            estPresentation
+                              ? estPresentation.pillClass
+                              : 'bg-[var(--surface-muted)] text-[var(--text-muted)] border border-[var(--border)]'
+                          }`}
+                        >
+                          {est.label}
+                        </span>
+                      </div>
+                    )}
 
                     <p className="text-xs text-[var(--text-secondary)] line-clamp-3 leading-relaxed">
                       {preview}...

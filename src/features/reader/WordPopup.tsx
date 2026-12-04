@@ -1,8 +1,17 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { packSupportsRuby, type DictionaryEntry, type LanguagePack, type Token, type KanjiDetail } from '../../core/languagePack';
-import { getImports, hasOfficialLevelList, lookupFrequencyRank, type CardType, type ClozeData, type ImportRecord, type WordStatusType } from '../../db/db';
+import { getImports, lookupFrequencyRank, type CardType, type ClozeData, type ImportRecord, type WordStatusType } from '../../db/db';
 import { normalizeLookupKey } from '../../core/textNormalize';
+import {
+  FREQUENCY_LEVEL_DISCLAIMER,
+  NO_FREQUENCY_DATA_LABEL,
+  formatFrequencyBandDisplay,
+  getLanguageLevelState,
+  resolveWordLevel,
+  sanitizeLevelForLanguage,
+  type LanguageLevelState,
+} from '../../core/levelSystems';
 import {
   addCardsForWord,
   findDuplicateCard,
@@ -203,7 +212,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   onMouseLeave,
 }) => {
   const navigate = useNavigate();
-  const { wordStatuses, setWordStatus, zhPinyinMode, zhToneColors, koRomanizationMode } = useAppStore();
+  const { wordStatuses, setWordStatus, zhPinyinMode, zhToneColors, koRomanizationMode, showLevelsByLang } = useAppStore();
   const [activeTab, setActiveTab] = useState<'meanings' | 'grammar' | 'kanji' | 'examples'>('meanings');
   const [addedFeedback, setAddedFeedback] = useState<{ type: 'added' | 'duplicate' | 'partial'; text: string } | null>(null);
   const [decks, setDecks] = useState<DeckWithCount[]>([]);
@@ -218,7 +227,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   const [hasInstalledKanji, setHasInstalledKanji] = useState<boolean>(true);
   const [selectedKanjiChar, setSelectedKanjiChar] = useState<string | null>(null);
   const [standaloneFreqRank, setStandaloneFreqRank] = useState<number | undefined>(undefined);
-  const [hasOfficialLevel, setHasOfficialLevel] = useState<boolean>(pack.id === 'ja');
+  const [langLevelState, setLangLevelState] = useState<LanguageLevelState | null>(null);
   const [showDeveloperTools, setShowDeveloperTools] = useState<boolean>(false);
   const [importsById, setImportsById] = useState<Map<string, ImportRecord>>(new Map());
   const [isGrammarNotesOpen, setIsGrammarNotesOpen] = useState<boolean>(false);
@@ -362,21 +371,15 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   const isGrammarParticle = allPosTags.includes('Grammar Particle');
   const isCopula = allPosTags.includes('Copula');
   const isProtectedGrammar = isGrammarParticle || isCopula;
-  // Only show CEFR/HSK/TOPIK level pills for non-Japanese languages if an official level list is installed
-  // OR if the imported dictionary entry itself has a non-empty level column (e.g. "HSK 2", "HSK 7-9").
+  // Detect installed official level system or fallback Frequency levels for pack.id
   useEffect(() => {
-    if (pack.id === 'ja') {
-      setHasOfficialLevel(true);
-      return;
-    }
-    setHasOfficialLevel(false);
     let cancelled = false;
-    hasOfficialLevelList(pack.id)
-      .then((has) => {
-        if (!cancelled) setHasOfficialLevel(has);
+    getLanguageLevelState(pack.id)
+      .then((state) => {
+        if (!cancelled) setLangLevelState(state);
       })
       .catch(() => {
-        if (!cancelled) setHasOfficialLevel(false);
+        if (!cancelled) setLangLevelState(null);
       });
     return () => {
       cancelled = true;
@@ -394,10 +397,8 @@ export const WordPopup: React.FC<WordPopupProps> = ({
   const rawLevel = isImportedForLevel
     ? entryObjForLevel?.level
     : entryObjForLevel?.level || token.level;
-  const level =
-    pack.id === 'ja' || hasOfficialLevel || (isImportedForLevel && Boolean(rawLevel && rawLevel.trim()))
-      ? rawLevel?.trim() || undefined
-      : undefined;
+  const explicitSanitizedLevel = sanitizeLevelForLanguage(pack.id, rawLevel);
+  const showLevels = showLevelsByLang[pack.id] !== false;
   // Fallback lookup in standalone frequencyEntries table when dictionary entry has no embedded rank
   useEffect(() => {
     const directRank =
@@ -444,25 +445,42 @@ export const WordPopup: React.FC<WordPopupProps> = ({
     return deriveFrequencyInfo(priorityTags, frequency);
   }, [priorityTags, frequency]);
 
+  const resolvedWordLevel = useMemo(
+    () =>
+      resolveWordLevel({
+        languageId: pack.id,
+        explicitLevel: explicitSanitizedLevel,
+        frequencyRank: frequency,
+        systemInfo: langLevelState?.systemInfo,
+      }),
+    [pack.id, explicitSanitizedLevel, frequency, langLevelState]
+  );
+  const level = resolvedWordLevel.level;
+
   const effectiveFrequencyBand = hasFrequencyData
-    ? typeof frequency === 'number' && frequency > 0
-      ? deriveBandFromRank(frequency)
-      : activeEntryData?.frequencyBand || entry?.frequencyBand || freqInfo.frequencyBand
+    ? formatFrequencyBandDisplay(
+        activeEntryData?.frequencyBand || entry?.frequencyBand || freqInfo.frequencyBand,
+        frequency
+      )
     : undefined;
   const effectivePriorityBadge = hasFrequencyData
-    ? priorityBadge || (freqInfo.priorityBadge !== 'Uncommon' ? freqInfo.priorityBadge : undefined)
+    ? priorityBadge && priorityBadge !== 'Uncommon' && priorityBadge !== NO_FREQUENCY_DATA_LABEL
+      ? priorityBadge
+      : freqInfo.priorityBadge !== 'Uncommon' && freqInfo.priorityBadge !== NO_FREQUENCY_DATA_LABEL
+      ? freqInfo.priorityBadge
+      : undefined
     : undefined;
-  const kanjiList = entry?.kanjiBreakdown || [];
+  const kanjiList = pack.id === 'ja' ? entry?.kanjiBreakdown || [] : [];
   const examples =
     (activeEntryData?.examples && activeEntryData.examples.length > 0
       ? activeEntryData.examples
       : entry?.examples) || [];
   const isSampleFallback = activeEntryData?.isSampleFallback ?? entry?.isSampleFallback ?? true;
 
-  const hasWordJlptLevel = Boolean(level && /^N[1-5]$/i.test(level));
+  const hasWordJlptLevel = Boolean(pack.id === 'ja' && level && /^N[1-5]$/i.test(level));
   const hardestKanjiLevel = useMemo(() => {
-    return getHardestKanjiLevel(kanjiDetails);
-  }, [kanjiDetails]);
+    return pack.id === 'ja' ? getHardestKanjiLevel(kanjiDetails) : null;
+  }, [pack.id, kanjiDetails]);
 
   const isStemmerFallback = Boolean(activeEntryData?.isStemmerFallback);
   const removedEndingsText = useMemo(() => {
@@ -926,37 +944,34 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                 {currentStatus}
               </span>
 
-              {/* Word Level: JLPT (N5-N1), CEFR (A1-C2), TOPIK (1-6), HSK (1-6) */}
-              {level && level.trim() ? (
-                <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
-                    /^(N5|A1|TOPIK 1|HSK 1)$/i.test(level.trim())
-                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
-                      : /^(N4|A2|TOPIK 2|HSK 2)$/i.test(level.trim())
-                      ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/80 dark:text-sky-300 border-sky-300 dark:border-sky-800'
-                      : /^(N3|B1|TOPIK 3|HSK 3)$/i.test(level.trim())
-                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300 dark:border-amber-800'
-                      : /^(N2|B2|TOPIK 4|HSK 4)$/i.test(level.trim())
-                      ? 'bg-orange-100 text-orange-800 dark:bg-orange-950/80 dark:text-orange-300 border-orange-300 dark:border-orange-800'
-                      : 'bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 border-rose-300 dark:border-rose-800'
-                  }`}
-                >
-                  {level.trim().toUpperCase()}
-                </span>
-              ) : !isCaseEnding ? (
-                <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
-                  {pack.id === 'ja'
-                    ? 'No level'
-                    : hasOfficialLevel
-                    ? `Not in ${pack.levelSystem.name} list`
-                    : 'No level list'}
-                </span>
-              ) : null}
+              {/* Word Level using the word's own language level system */}
+              {showLevels && !isCaseEnding && (
+                resolvedWordLevel.presentation ? (
+                  <span
+                    title={
+                      resolvedWordLevel.isApproximateFrequency
+                        ? FREQUENCY_LEVEL_DISCLAIMER
+                        : resolvedWordLevel.systemName
+                    }
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${resolvedWordLevel.presentation.pillClass}`}
+                  >
+                    {resolvedWordLevel.isApproximateFrequency
+                      ? `${resolvedWordLevel.presentation.badgeText} (freq)`
+                      : pack.id === 'ja'
+                      ? resolvedWordLevel.presentation.code
+                      : resolvedWordLevel.presentation.badgeText}
+                  </span>
+                ) : (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
+                    {resolvedWordLevel.missingLabel}
+                  </span>
+                )
+              )}
 
               {/* Frequency Band & Rank or "No frequency data" */}
               {hasFrequencyData ? (
                 <>
-                  {effectiveFrequencyBand && (
+                  {effectiveFrequencyBand && effectiveFrequencyBand !== NO_FREQUENCY_DATA_LABEL && (
                     <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-purple-100 text-purple-800 dark:bg-purple-950/90 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
                       {effectiveFrequencyBand}
                     </span>
@@ -982,10 +997,15 @@ export const WordPopup: React.FC<WordPopupProps> = ({
                 </>
               ) : !isCaseEnding ? (
                 <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
-                  No frequency data
+                  {NO_FREQUENCY_DATA_LABEL}
                 </span>
               ) : null}
             </div>
+            {showLevels && resolvedWordLevel.isApproximateFrequency && resolvedWordLevel.presentation && (
+              <p className="text-[10px] text-[var(--text-muted)]">
+                Approximate frequency level (not CEFR or an exam).
+              </p>
+            )}
 
             {/* Reading line: only rendered for Japanese / Latin-script languages; Mandarin & Korean show reading once above headword */}
             {showBottomReadingLine && (
@@ -1488,7 +1508,7 @@ export const WordPopup: React.FC<WordPopupProps> = ({
           </div>
         )}
 
-        {activeTab === 'kanji' && (
+        {pack.id === 'ja' && activeTab === 'kanji' && (
           <div className="space-y-2.5">
             {!hasInstalledKanji && (
               <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">

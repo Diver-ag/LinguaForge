@@ -47,6 +47,7 @@ import {
   type HostedCatalogManifest,
   type HostedCreditRecord,
 } from '../../core/hostedCatalog';
+import { invalidateLanguageLevelStateCache } from '../../core/levelSystems';
 import {
   Package,
   CheckCircle2,
@@ -677,6 +678,7 @@ export const LanguagePacksView: React.FC = () => {
         setImportStatusMessage(
           `Import successful! ${data.count.toLocaleString()} entries indexed.`
         );
+        invalidateLanguageLevelStateCache();
         await loadAllStatuses();
         await logEvent('pack_imported', {
           importId: data.importId,

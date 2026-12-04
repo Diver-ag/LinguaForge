@@ -18,6 +18,7 @@ import {
 } from '../../core/statsEngine';
 import { DailyGoalRing } from '../../components/DailyGoalRing';
 import { CardEditModal } from '../cards/CardEditModal';
+import { FREQUENCY_LEVEL_DISCLAIMER } from '../../core/levelSystems';
 import {
   CalendarHeatmapSvg,
   CardTypeBreakdownChart,
@@ -179,6 +180,7 @@ export const StatsView: React.FC = () => {
 
       const computed = await computeDashboardStats({
         languageId: languageFilter,
+        fallbackLanguageId: activeLanguageId,
         deckId: effectiveDeckId,
         cardType: cardTypeFilter,
         period,
@@ -192,7 +194,7 @@ export const StatsView: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [languageFilter, deckFilter, cardTypeFilter, period]);
+  }, [languageFilter, activeLanguageId, deckFilter, cardTypeFilter, period]);
 
   useEffect(() => {
     loadStats();
@@ -884,7 +886,13 @@ export const StatsView: React.FC = () => {
         {/* Row 7: Progress by Level */}
         <StatsCard
           title={`Progress by Level (${stats?.levelProgress.systemName || activePack.levelSystem.name})`}
-          subtitle="Counts are calculated strictly against the vocabulary and kanji lists currently imported on this device."
+          subtitle={
+            stats?.levelProgress.isApproximateFrequency
+              ? `${FREQUENCY_LEVEL_DISCLAIMER} Counts use installed frequency and dictionary data.`
+              : stats?.levelProgress.supportsKanji
+              ? 'Counts are calculated strictly against the vocabulary and kanji lists currently imported on this device.'
+              : 'Counts are calculated strictly against the vocabulary and level data currently imported on this device.'
+          }
           action={<GraduationCap className="w-4 h-4 text-[var(--text-muted)]" />}
           loading={loading}
           error={error}
@@ -905,7 +913,7 @@ export const StatsView: React.FC = () => {
                 (stats.levelProgress.supportsKanji && !stats.levelProgress.hasImportedKanji)) && (
                 <p className="text-[11px] text-[var(--text-muted)]">
                   {!stats.levelProgress.hasImportedVocab &&
-                    'No vocabulary level list imported yet (totals show 0 until imported). '}
+                    'No vocabulary or frequency data installed yet (totals show 0 until imported). '}
                   {stats.levelProgress.supportsKanji &&
                     !stats.levelProgress.hasImportedKanji &&
                     'No kanji level list imported yet (Kanji totals reflect only imported lists).'}
@@ -937,7 +945,7 @@ export const StatsView: React.FC = () => {
                       return (
                         <tr key={row.code}>
                           <td className="py-2.5 pr-4 font-bold text-[var(--text)] whitespace-nowrap">
-                            {row.isNoLevel ? 'No level' : row.label}
+                            {row.isNoLevel ? stats.levelProgress.unrankedLabel || row.label : row.label}
                           </td>
                           <td className="py-2.5 pr-4 min-w-[200px]">
                             <div className="flex items-center justify-between gap-2 mb-1">

@@ -30,6 +30,8 @@ export interface StudySettings {
   speechVoiceByLang: Record<string, string>; // remembered TTS voiceURI/name per language pack ID or ttsCode
   speechRate: number; // default speech playback rate (0.5 - 1.5, default 0.9)
   listeningAutoPlay: boolean; // auto-play audio when a listening card is shown (default true)
+  showLevelsByLang: Record<string, boolean>; // per-language level badge visibility (default true)
+  colorByLevelByLang: Record<string, boolean>; // per-language word coloring by level in Reader (default false)
 }
 
 export const DEFAULT_STUDY_SETTINGS: StudySettings = {
@@ -49,7 +51,25 @@ export const DEFAULT_STUDY_SETTINGS: StudySettings = {
   speechVoiceByLang: {},
   speechRate: 0.9,
   listeningAutoPlay: true,
+  showLevelsByLang: {},
+  colorByLevelByLang: {},
 };
+
+export function getShowLevelsForLanguage(
+  settings: Pick<StudySettings, 'showLevelsByLang'> | null | undefined,
+  langId: string
+): boolean {
+  if (!settings?.showLevelsByLang) return true;
+  return settings.showLevelsByLang[langId] !== false;
+}
+
+export function getColorByLevelForLanguage(
+  settings: Pick<StudySettings, 'colorByLevelByLang'> | null | undefined,
+  langId: string
+): boolean {
+  if (!settings?.colorByLevelByLang) return false;
+  return settings.colorByLevelByLang[langId] === true;
+}
 
 export const STUDY_SETTINGS_KEY = 'studySettings';
 export const DEVELOPER_SETTINGS_KEY = 'developerSettings';
@@ -91,6 +111,18 @@ export function normalizeStudySettings(raw?: Partial<StudySettings> | null): Stu
     }
   }
 
+  const cleanBoolMap = (input: unknown): Record<string, boolean> => {
+    const out: Record<string, boolean> = {};
+    if (input && typeof input === 'object') {
+      for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+        if (typeof k === 'string' && k.trim() && typeof v === 'boolean') {
+          out[k.trim()] = v;
+        }
+      }
+    }
+    return out;
+  };
+
   return {
     newCardsPerDay: Math.round(clampNum(s.newCardsPerDay, DEFAULT_STUDY_SETTINGS.newCardsPerDay, 0, 9999)),
     maxReviewsPerDay: Math.round(clampNum(s.maxReviewsPerDay, DEFAULT_STUDY_SETTINGS.maxReviewsPerDay, 0, 99999)),
@@ -119,6 +151,8 @@ export function normalizeStudySettings(raw?: Partial<StudySettings> | null): Stu
       s.listeningAutoPlay !== undefined
         ? Boolean(s.listeningAutoPlay)
         : DEFAULT_STUDY_SETTINGS.listeningAutoPlay,
+    showLevelsByLang: cleanBoolMap(s.showLevelsByLang),
+    colorByLevelByLang: cleanBoolMap(s.colorByLevelByLang),
   };
 }
 

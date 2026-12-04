@@ -11,19 +11,7 @@ import { JAPANESE_DICTIONARY_SAMPLE } from './dictionaryData';
 import { JAPANESE_GRAMMAR_DATABASE } from './grammarData';
 import { getKanjiBreakdown, JAPANESE_KANJI_DATABASE } from './kanjiData';
 import { hiraganaToRomaji, tokenizeJapanese } from './tokenizer';
-
-const JLPT_LEVEL_SYSTEM: DifficultyLevelSystem = {
-  id: 'jlpt',
-  name: 'JLPT',
-  levels: [
-    { code: 'N5', label: 'JLPT N5 (Beginner)', color: 'emerald', rankOrder: 1 },
-    { code: 'N4', label: 'JLPT N4 (Elementary)', color: 'sky', rankOrder: 2 },
-    { code: 'N3', label: 'JLPT N3 (Intermediate)', color: 'amber', rankOrder: 3 },
-    { code: 'N2', label: 'JLPT N2 (Upper Intermediate)', color: 'indigo', rankOrder: 4 },
-    { code: 'N1', label: 'JLPT N1 (Advanced)', color: 'rose', rankOrder: 5 },
-  ],
-  defaultLevel: 'N5',
-};
+import { JLPT_LEVEL_SYSTEM } from '../../core/levelSystems';
 
 const ASSETS_MANIFEST: PackAssetManifestItem[] = [];
 

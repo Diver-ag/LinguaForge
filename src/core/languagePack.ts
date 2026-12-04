@@ -183,6 +183,9 @@ export function packSupportsRuby(pack: Pick<LanguagePack, 'id' | 'supportsRubyAn
 /**
  * Automatically maps a word's frequency rank (1 = most frequent) to a study level badge
  * when no explicit level tag is provided in a dictionary pack.
+ * - Japanese (`ja`): JLPT N5-N1
+ * - Mandarin (`zh`): returns undefined (HSK comes strictly from the dictionary "level" column)
+ * - Other languages: Frequency levels 1-6
  */
 export function mapFrequencyRankToLevel(languageId: string, frequencyRank?: number): string | undefined {
   if (typeof frequencyRank !== 'number' || !Number.isFinite(frequencyRank) || frequencyRank <= 0) {
@@ -198,30 +201,15 @@ export function mapFrequencyRankToLevel(languageId: string, frequencyRank?: numb
   }
 
   if (languageId === 'zh') {
-    if (frequencyRank <= 1000) return 'HSK 1';
-    if (frequencyRank <= 2500) return 'HSK 2';
-    if (frequencyRank <= 5000) return 'HSK 3';
-    if (frequencyRank <= 10000) return 'HSK 4';
-    if (frequencyRank <= 20000) return 'HSK 5';
-    return 'HSK 6';
+    return undefined;
   }
 
-  if (languageId === 'ko') {
-    if (frequencyRank <= 1000) return 'TOPIK 1';
-    if (frequencyRank <= 2500) return 'TOPIK 2';
-    if (frequencyRank <= 5000) return 'TOPIK 3';
-    if (frequencyRank <= 10000) return 'TOPIK 4';
-    if (frequencyRank <= 20000) return 'TOPIK 5';
-    return 'TOPIK 6';
-  }
-
-  // European languages (de, fr, it, pt, tr, nl) -> CEFR A1-C2
-  if (frequencyRank <= 1000) return 'A1';
-  if (frequencyRank <= 2500) return 'A2';
-  if (frequencyRank <= 5000) return 'B1';
-  if (frequencyRank <= 10000) return 'B2';
-  if (frequencyRank <= 20000) return 'C1';
-  return 'C2';
+  if (frequencyRank <= 1000) return '1';
+  if (frequencyRank <= 2000) return '2';
+  if (frequencyRank <= 4000) return '3';
+  if (frequencyRank <= 8000) return '4';
+  if (frequencyRank <= 16000) return '5';
+  return '6';
 }
 
 export function formatPackBytes(bytes?: number): string {
