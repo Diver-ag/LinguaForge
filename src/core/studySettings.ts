@@ -56,10 +56,11 @@ export const DEVELOPER_SETTINGS_KEY = 'developerSettings';
 export const DEMO_SYNTHETIC_META_KEY = 'demoSyntheticMeta';
 
 export const DEFAULT_HOSTED_MANIFEST_URL =
-  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.0/manifest.json';
+  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/manifest.json';
 
 export const LEGACY_DEFAULT_HOSTED_MANIFEST_URLS = new Set<string>([
   'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.2/manifest.json',
+  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.0/manifest.json',
 ]);
 
 export interface DeveloperSettings {

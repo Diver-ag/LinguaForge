@@ -4,10 +4,17 @@ import {
   type ImportRecord,
   type InstalledLanguagePackRecord,
   type JmdictEntryItem,
+  type KanjiEntryItem,
   type LinguaForgeDatabase,
   type PackFormItem,
 } from '../db/db';
 import { deriveBandFromRank, deriveFrequencyInfo } from '../packs/japanese/jmdictFrequency';
+import {
+  isEasierLevel,
+  parseKanjiListTable,
+  resolveRowJlptLevel,
+  SINGLE_KANJI_REGEX,
+} from '../packs/japanese/kanjiListParser';
 import { mapFrequencyRankToLevel } from './languagePack';
 import {
   FOLD_FORM_PREFIX,
@@ -69,8 +76,9 @@ export interface FastPackImportOptions {
 export interface FastPackImportRequest {
   languageId: string;
   content: Uint8Array | ArrayBuffer | string;
-  kind: 'dictionary' | 'frequency' | 'forms';
+  kind: 'dictionary' | 'frequency' | 'forms' | 'kanji-levels';
   fileName: string;
+  format?: string;
   options?: FastPackImportOptions;
 }
 
@@ -82,6 +90,129 @@ export interface FastPackImportResult {
   fileSize: number;
   durationMs: number;
   executionThread?: 'worker' | 'main-thread';
+}
+
+export function transformJmdictSimplifiedWord(
+  w: any,
+  index: number,
+  languageId: string,
+  importId: string
+): JmdictEntryItem | null {
+  if (!w || typeof w !== 'object') return null;
+
+  const kanjiList: { text: string; common?: boolean; tags?: string[] }[] = (
+    Array.isArray(w.kanji) ? w.kanji : []
+  )
+    .map((k: any) => ({
+      text: normalizeExactSpelling(String(k?.text || '')),
+      common: Boolean(k?.common),
+      tags: Array.isArray(k?.tags)
+        ? k.tags.map((t: any) => String(t).trim()).filter(Boolean)
+        : [],
+    }))
+    .filter((k: { text: string }) => Boolean(k.text));
+
+  const kanaList: { text: string; common?: boolean; tags?: string[] }[] = (
+    Array.isArray(w.kana) ? w.kana : []
+  )
+    .map((k: any) => ({
+      text: normalizeExactSpelling(String(k?.text || '')),
+      common: Boolean(k?.common),
+      tags: Array.isArray(k?.tags)
+        ? k.tags.map((t: any) => String(t).trim()).filter(Boolean)
+        : [],
+    }))
+    .filter((k: { text: string }) => Boolean(k.text));
+
+  const commonKanji = kanjiList.find((k) => k.common);
+  const commonKana = kanaList.find((k) => k.common);
+  const primaryWord =
+    commonKanji?.text || kanjiList[0]?.text || commonKana?.text || kanaList[0]?.text || '';
+  if (!primaryWord) return null;
+
+  const primaryReading = commonKana?.text || kanaList[0]?.text || '';
+
+  const formTerms: string[] = [];
+  for (const k of kanjiList) if (k.text) formTerms.push(k.text);
+  for (const r of kanaList) if (r.text) formTerms.push(r.text);
+  const forms = collectDictionaryForms(formTerms, languageId);
+
+  const tagsSet = new Set<string>();
+  let anyCommon = false;
+  for (const k of kanjiList) {
+    if (k.common) anyCommon = true;
+    for (const t of k.tags || []) tagsSet.add(t);
+  }
+  for (const r of kanaList) {
+    if (r.common) anyCommon = true;
+    for (const t of r.tags || []) tagsSet.add(t);
+  }
+  if (anyCommon && tagsSet.size === 0) {
+    tagsSet.add('spec1');
+  }
+  const priorityTags = Array.from(tagsSet);
+  const freq = deriveFrequencyInfo(priorityTags);
+
+  const senseArr = Array.isArray(w.sense) ? w.sense : [];
+  const senses: { partsOfSpeech: string[]; glosses: string[] }[] = senseArr
+    .map((s: any) => {
+      const glosses: string[] = [];
+      if (Array.isArray(s?.gloss)) {
+        for (const g of s.gloss) {
+          if (typeof g === 'string') {
+            const txt = g.trim();
+            if (txt) glosses.push(txt);
+          } else if (g && typeof g === 'object') {
+            const lang = g.lang || g['xml:lang'];
+            if (lang && lang !== 'eng' && lang !== 'en') {
+              continue;
+            }
+            const txt = String(g.text ?? g.$ ?? '').trim();
+            if (txt) glosses.push(txt);
+          }
+        }
+      }
+      const partsOfSpeech: string[] = Array.isArray(s?.partOfSpeech)
+        ? s.partOfSpeech.map((p: any) => String(p).trim()).filter(Boolean)
+        : typeof s?.partOfSpeech === 'string' && s.partOfSpeech.trim()
+        ? [s.partOfSpeech.trim()]
+        : [];
+      return { partsOfSpeech, glosses };
+    })
+    .filter(
+      (s: { partsOfSpeech: string[]; glosses: string[] }) =>
+        s.glosses.length > 0 || s.partsOfSpeech.length > 0
+    );
+
+  if (!senses.some((s) => s.glosses.length > 0)) {
+    return null;
+  }
+
+  const examples = extractJmdictExamplesFromSenses(senseArr);
+  const entryId =
+    languageId === 'ja'
+      ? String(w.id ?? `dictionary-${primaryWord}-${index}`)
+      : w.id !== undefined && w.id !== null
+      ? `${languageId}-${String(w.id)}`
+      : `${importId}-${index}-${primaryWord}`;
+
+  return {
+    id: entryId,
+    languageCode: languageId,
+    forms,
+    kanji: kanjiList,
+    kana: kanaList,
+    senses,
+    primaryWord,
+    primaryReading,
+    priorityScore: freq.priorityScore,
+    priorityTags,
+    frequencyBand: priorityTags.length > 0 ? freq.frequencyBand : undefined,
+    frequencyRank: freq.frequencyRank,
+    importIds: [importId],
+    kinds: ['dictionary'],
+    ...(examples.length > 0 ? { examples } : {}),
+  };
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -678,6 +809,7 @@ export async function executeFastNonJapaneseImport(
   const detected = await detectAndDecodePackContent(content, {
     packTitle: fileName,
     filePath: fileName,
+    declaredFormat: request.format,
   });
   throwIfAborted(signal);
 
@@ -1101,9 +1233,240 @@ export async function executeFastNonJapaneseImport(
     };
   }
 
+  if (kind === 'kanji-levels') {
+    const parsedTable = parseKanjiListTable(detected.text, fileName);
+    const {
+      charCol,
+      levelCol,
+      readingCol,
+      onCol,
+      kunCol,
+      meaningCol,
+      strokeCol,
+    } = parsedTable.detectedMapping;
+    const inferredLevel = parsedTable.inferredLevel;
+    const now = Date.now();
+    const importId =
+      options?.importId ||
+      (resolvedSourceTag === 'hosted'
+        ? `hosted-${languageId}-${options?.hostedFileId || 'kanji-levels'}-${now}`
+        : `custom-${languageId}-kanji-levels-${now}`);
+
+    const kanjiMap = new Map<string, KanjiEntryItem>();
+    for (const row of parsedTable.rows) {
+      const rawChar = charCol >= 0 ? (row[charCol] || '').normalize('NFC').trim() : '';
+      if (!rawChar || !SINGLE_KANJI_REGEX.test(rawChar)) continue;
+
+      const rawLvl = levelCol >= 0 ? row[levelCol] : '';
+      const lvl = resolveRowJlptLevel(rawLvl, inferredLevel);
+
+      const onReadings: string[] = [];
+      const kunReadings: string[] = [];
+      if (onCol !== -1 && row[onCol]) {
+        onReadings.push(
+          ...row[onCol]
+            .split(/[,;/、\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        );
+      }
+      if (kunCol !== -1 && row[kunCol]) {
+        kunReadings.push(
+          ...row[kunCol]
+            .split(/[,;/、\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        );
+      }
+      if (readingCol !== -1 && row[readingCol] && onReadings.length === 0 && kunReadings.length === 0) {
+        const rParts = row[readingCol]
+          .split(/[,;/、\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        for (const r of rParts) {
+          if (/[\u30a0-\u30ff]/.test(r)) onReadings.push(r);
+          else kunReadings.push(r);
+        }
+      }
+
+      const meanings: string[] = [];
+      if (meaningCol !== -1 && row[meaningCol]) {
+        meanings.push(
+          ...row[meaningCol]
+            .split(/[,;/|]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        );
+      }
+
+      let strokeCount: number | undefined = undefined;
+      if (strokeCol !== -1 && row[strokeCol]) {
+        const parsedStroke = parseInt(row[strokeCol].replace(/\D/g, ''), 10);
+        if (!Number.isNaN(parsedStroke) && parsedStroke > 0) strokeCount = parsedStroke;
+      }
+
+      const existing = kanjiMap.get(rawChar);
+      if (existing) {
+        if (isEasierLevel(lvl, existing.jlptLevel)) {
+          existing.jlptLevel = lvl;
+        }
+        if (onReadings.length > 0) {
+          existing.readings = {
+            ...existing.readings,
+            on: Array.from(new Set([...(existing.readings?.on || []), ...onReadings])),
+          };
+        }
+        if (kunReadings.length > 0) {
+          existing.readings = {
+            ...existing.readings,
+            kun: Array.from(new Set([...(existing.readings?.kun || []), ...kunReadings])),
+          };
+        }
+        if (meanings.length > 0) {
+          existing.meanings = Array.from(new Set([...(existing.meanings || []), ...meanings]));
+        }
+        if (strokeCount && !existing.strokeCount) {
+          existing.strokeCount = strokeCount;
+        }
+        existing.updatedAt = now;
+      } else {
+        kanjiMap.set(rawChar, {
+          character: rawChar,
+          jlptLevel: lvl,
+          readings:
+            onReadings.length > 0 || kunReadings.length > 0
+              ? { on: onReadings, kun: kunReadings }
+              : undefined,
+          meanings: meanings.length > 0 ? meanings : undefined,
+          strokeCount,
+          importIds: [importId],
+          updatedAt: now,
+        });
+      }
+    }
+
+    const kanjiList = Array.from(kanjiMap.values());
+    if (kanjiList.length === 0) {
+      throw new Error(
+        `No valid kanji entries found in "${fileName}" (detected ${detected.detectedLabel}).`
+      );
+    }
+
+    emitProgress(
+      15,
+      `Importing 0 / ${kanjiList.length.toLocaleString()} entries`,
+      true,
+      { phase: 'importing', processedEntries: 0, totalEntries: kanjiList.length }
+    );
+
+    for (let i = 0; i < kanjiList.length; i += effectiveBatchSize) {
+      throwIfAborted(signal);
+      const slice = kanjiList.slice(i, i + effectiveBatchSize);
+      const chars = slice.map((item) => item.character);
+
+      await targetDb.transaction('rw', [targetDb.kanjiEntries], async () => {
+        const existingRows = await targetDb.kanjiEntries.bulkGet(chars);
+        const toPut: KanjiEntryItem[] = [];
+        for (let j = 0; j < slice.length; j++) {
+          const item = slice[j];
+          const prev = existingRows[j];
+          if (!prev) {
+            toPut.push(item);
+          } else {
+            const nextLevel = isEasierLevel(item.jlptLevel, prev.jlptLevel)
+              ? item.jlptLevel
+              : prev.jlptLevel;
+            const mergedOn = Array.from(
+              new Set([...(prev.readings?.on || []), ...(item.readings?.on || [])])
+            );
+            const mergedKun = Array.from(
+              new Set([...(prev.readings?.kun || []), ...(item.readings?.kun || [])])
+            );
+            const mergedMeanings = Array.from(
+              new Set([...(prev.meanings || []), ...(item.meanings || [])])
+            );
+            toPut.push({
+              character: item.character,
+              jlptLevel: nextLevel,
+              readings:
+                mergedOn.length > 0 || mergedKun.length > 0
+                  ? { ...(prev.readings || {}), on: mergedOn, kun: mergedKun }
+                  : prev.readings,
+              meanings: mergedMeanings.length > 0 ? mergedMeanings : prev.meanings,
+              strokeCount: prev.strokeCount || item.strokeCount,
+              importIds: Array.from(new Set([...(prev.importIds || []), importId])),
+              updatedAt: now,
+            });
+          }
+        }
+        await targetDb.kanjiEntries.bulkPut(toPut);
+      });
+
+      const doneCount = Math.min(i + slice.length, kanjiList.length);
+      const ratio = doneCount / Math.max(1, kanjiList.length);
+      emitProgress(
+        Math.min(92, 15 + Math.round(ratio * 77)),
+        `Importing ${doneCount.toLocaleString()} / ${kanjiList.length.toLocaleString()} entries`,
+        false,
+        { phase: 'importing', processedEntries: doneCount, totalEntries: kanjiList.length }
+      );
+      if (shouldYield) {
+        await yieldToMainThread();
+      }
+    }
+
+    emitProgress(96, 'Saving', true, {
+      phase: 'saving',
+      processedEntries: kanjiList.length,
+      totalEntries: kanjiList.length,
+    });
+
+    const durationMs = Math.max(1, Date.now() - startedAt);
+    const imp: ImportRecord = {
+      importId,
+      languageCode: languageId,
+      kind: 'kanji-levels',
+      fileName,
+      fileSize: detected.sizeBytes,
+      fingerprint: options?.sha256 || `${importId}-${kanjiList.length}`,
+      date: now,
+      entryCount: kanjiList.length,
+      durationMs,
+      version: options?.version || options?.manifestVersion || 'custom',
+      description:
+        options?.description ||
+        `${resolvedSourceTag === 'hosted' ? 'Hosted' : 'Custom'} kanji-levels import (${fileName})`,
+      sourceTag: resolvedSourceTag,
+      hostedFileId: options?.hostedFileId,
+      manifestVersion: options?.manifestVersion,
+      sha256: options?.sha256,
+      variant: options?.variant,
+      fileUrl: options?.fileUrl,
+    };
+
+    await targetDb.transaction('rw', [targetDb.imports], async () => {
+      await targetDb.imports.put(imp);
+    });
+
+    emitProgress(100, 'Saving', true, {
+      phase: 'saving',
+      processedEntries: kanjiList.length,
+      totalEntries: kanjiList.length,
+    });
+
+    return {
+      importedCount: kanjiList.length,
+      importId,
+      fileSize: detected.sizeBytes,
+      durationMs,
+      executionThread,
+    };
+  }
+
   // kind === 'dictionary'
   const parsedEntries: RawPackEntryInput[] = [];
   let parsedForms: Record<string, string[]> = {};
+  let jmdictRawWords: any[] | null = null;
 
   if (detected.format === 'csv' || detected.format === 'tsv') {
     const table = parseDelimitedPackTable(detected.text, fileName, 'common-dict');
@@ -1148,21 +1511,37 @@ export async function executeFastNonJapaneseImport(
         `Invalid dictionary JSON in "${fileName}" (detected ${detected.detectedLabel}): expected JSON object or array.`
       );
     }
-    const isJmdict = !Array.isArray(data) && Array.isArray(data.words);
-    if (Array.isArray(data) || Array.isArray(data.entries) || isJmdict || Array.isArray(data.items)) {
-      const extracted = extractRawPackDataFromParsedJson(data, undefined, languageId);
-      parsedEntries.push(...extracted.entries);
-      parsedForms = extracted.forms;
+
+    if (request.format === 'jmdict-simplified-zip' || isJmdictSimplifiedPayload(data)) {
+      jmdictRawWords = Array.isArray(data)
+        ? data
+        : Array.isArray(data.words)
+        ? data.words
+        : Array.isArray(data.entries)
+        ? data.entries
+        : Array.isArray(data.items)
+        ? data.items
+        : [data];
+      if (data.forms && typeof data.forms === 'object') {
+        parsedForms = normalizeFormsMap(data.forms, languageId);
+      }
     } else {
-      const list: any[] = Object.entries(data).map(([word, val]: [string, any]) =>
-        typeof val === 'object' && val !== null
-          ? { word, ...val }
-          : { word, meanings: [String(val)] }
-      );
-      for (const item of list) {
-        const normalizedItem = normalizeRawPackItem(item, 'dictionary');
-        if (normalizedItem) {
-          parsedEntries.push(normalizedItem);
+      const isJmdict = !Array.isArray(data) && Array.isArray(data.words);
+      if (Array.isArray(data) || Array.isArray(data.entries) || isJmdict || Array.isArray(data.items)) {
+        const extracted = extractRawPackDataFromParsedJson(data, undefined, languageId);
+        parsedEntries.push(...extracted.entries);
+        parsedForms = extracted.forms;
+      } else {
+        const list: any[] = Object.entries(data).map(([word, val]: [string, any]) =>
+          typeof val === 'object' && val !== null
+            ? { word, ...val }
+            : { word, meanings: [String(val)] }
+        );
+        for (const item of list) {
+          const normalizedItem = normalizeRawPackItem(item, 'dictionary');
+          if (normalizedItem) {
+            parsedEntries.push(normalizedItem);
+          }
         }
       }
     }
@@ -1170,6 +1549,146 @@ export async function executeFastNonJapaneseImport(
     throw new Error(
       `Unsupported dictionary format in "${fileName}" (detected ${detected.detectedLabel}).`
     );
+  }
+
+  if (jmdictRawWords !== null) {
+    const totalRaw = jmdictRawWords.length;
+    if (totalRaw === 0) {
+      throw new Error(
+        `No valid vocabulary entries were found in "${fileName}" (detected ${detected.detectedLabel}).`
+      );
+    }
+
+    throwIfAborted(signal);
+    const now = Date.now();
+    const importId =
+      options?.importId ||
+      (resolvedSourceTag === 'hosted'
+        ? `hosted-${languageId}-${options?.hostedFileId || kind}-${now}`
+        : `custom-${languageId}-${kind}-${now}`);
+
+    emitProgress(
+      12,
+      `Importing 0 / ${totalRaw.toLocaleString()} entries`,
+      true,
+      { phase: 'importing', processedEntries: 0, totalEntries: totalRaw }
+    );
+
+    let importedCount = 0;
+    for (let i = 0; i < totalRaw; i += effectiveBatchSize) {
+      throwIfAborted(signal);
+      const sliceEnd = Math.min(i + effectiveBatchSize, totalRaw);
+      const batchItems: JmdictEntryItem[] = [];
+      for (let j = i; j < sliceEnd; j++) {
+        const item = transformJmdictSimplifiedWord(jmdictRawWords[j], j, languageId, importId);
+        if (item) {
+          batchItems.push(item);
+        }
+      }
+      if (batchItems.length > 0) {
+        await targetDb.transaction('rw', [targetDb.jmdictEntries], async () => {
+          await targetDb.jmdictEntries.bulkPut(batchItems);
+        });
+        importedCount += batchItems.length;
+      }
+      const ratio = Math.min(1, sliceEnd / Math.max(1, totalRaw));
+      emitProgress(
+        Math.min(92, 12 + Math.round(ratio * 80)),
+        `Importing ${sliceEnd.toLocaleString()} / ${totalRaw.toLocaleString()} entries`,
+        false,
+        { phase: 'importing', processedEntries: sliceEnd, totalEntries: totalRaw }
+      );
+      if (shouldYield) {
+        await yieldToMainThread();
+      }
+    }
+
+    if (importedCount === 0) {
+      throw new Error(
+        `No valid vocabulary entries were found in "${fileName}" (detected ${detected.detectedLabel}).`
+      );
+    }
+
+    if (Object.keys(parsedForms).length > 0) {
+      throwIfAborted(signal);
+      await storePackFormsBatchedTx(targetDb, languageId, parsedForms, {
+        importId,
+        signal,
+        batchSize: effectiveBatchSize,
+        yieldBetweenBatches: shouldYield,
+      });
+    }
+
+    emitProgress(96, 'Saving', true, {
+      phase: 'saving',
+      processedEntries: importedCount,
+      totalEntries: importedCount,
+    });
+
+    const totalCount = await targetDb.jmdictEntries
+      .where('languageCode')
+      .equals(languageId)
+      .filter((r) => !r.kinds?.includes('sentences'))
+      .count();
+    const durationMs = Math.max(1, Date.now() - startedAt);
+
+    const imp: ImportRecord = {
+      importId,
+      languageCode: languageId,
+      kind: 'dictionary',
+      fileName,
+      fileSize: detected.sizeBytes,
+      fingerprint: options?.sha256 || `${importId}-${importedCount}`,
+      date: now,
+      entryCount: importedCount,
+      durationMs,
+      version: options?.version || options?.manifestVersion || 'custom',
+      description:
+        options?.description ||
+        `${resolvedSourceTag === 'hosted' ? 'Hosted' : 'Custom'} dictionary import (${fileName})`,
+      sourceTag: resolvedSourceTag,
+      hostedFileId: options?.hostedFileId,
+      manifestVersion: options?.manifestVersion,
+      sha256: options?.sha256,
+      variant: options?.variant,
+      fileUrl: options?.fileUrl,
+    };
+
+    await targetDb.transaction('rw', [targetDb.imports, targetDb.installedPacks], async () => {
+      await targetDb.imports.put(imp);
+
+      if (!options?.skipInstalledPackUpdate) {
+        const existingPack = await targetDb.installedPacks.get(languageId);
+        const nextRecord: InstalledLanguagePackRecord = {
+          languageId,
+          version:
+            options?.manifestVersion ||
+            existingPack?.version ||
+            options?.defaultPackVersion ||
+            '1.0.0',
+          installedAt: existingPack?.installedAt || now,
+          updatedAt: now,
+          source: resolvedSourceTag === 'hosted' ? 'cloud' : existingPack?.source || 'custom',
+          entryCount: totalCount,
+          sizeBytes: (existingPack?.sizeBytes || 0) + detected.sizeBytes,
+          subpacks: Array.from(new Set([...(existingPack?.subpacks || []), importId])),
+        };
+        await targetDb.installedPacks.put(nextRecord);
+      }
+    });
+
+    emitProgress(100, 'Saving', true, {
+      phase: 'saving',
+      processedEntries: importedCount,
+      totalEntries: importedCount,
+    });
+    return {
+      importedCount,
+      importId,
+      fileSize: detected.sizeBytes,
+      durationMs,
+      executionThread,
+    };
   }
 
   if (parsedEntries.length === 0) {

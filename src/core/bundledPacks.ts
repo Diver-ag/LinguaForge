@@ -193,60 +193,7 @@ export const BUNDLED_PACK_INSTALL_ORDER: Record<BundledPackCategory, number> = {
 const SUPPORTED_LANG_IDS = ['ja', 'es', 'de', 'fr', 'it', 'pt', 'tr', 'nl', 'ko', 'zh'] as const;
 const SUPPORTED_LANG_SET = new Set<string>(SUPPORTED_LANG_IDS);
 
-function buildDefaultCloudUrl(langId: string): string {
-  const base = DEFAULT_PACK_MANIFEST_URL.replace(/\/manifest\.json$/, '');
-  return `${base}/${langId}.json.gz`;
-}
-
-/**
- * Immutable author-shipped default registry used offline and as baseline for Restore Defaults.
- */
-export const DEFAULT_BUNDLED_PACKS: readonly BundledPackDefinition[] = Object.freeze([
-  {
-    id: 'default-ja-core-dict',
-    languageId: 'ja',
-    category: 'core-dict',
-    title: 'Japanese Core Dictionary (v2.1)',
-    description: 'Core Japanese-English dictionary & inflection forms.',
-    sourceType: 'cloud-v2',
-    url: buildDefaultCloudUrl('ja'),
-    fileFormat: 'v2',
-    origin: 'default',
-  },
-  {
-    id: 'default-ja-kanji-levels',
-    languageId: 'ja',
-    category: 'kanji-levels',
-    title: 'Kanji & JLPT Levels Starter',
-    description: 'JLPT N5-N1 kanji characters with readings, meanings, and stroke counts.',
-    sourceType: 'public-file',
-    url: '/packs/ja-kanji-levels.csv',
-    fileFormat: 'csv',
-    origin: 'default',
-  },
-  {
-    id: 'default-ja-examples',
-    languageId: 'ja',
-    category: 'examples',
-    title: 'Japanese Example Sentences',
-    description: 'Contextual Japanese-English sentence pairs linked to core vocabulary.',
-    sourceType: 'public-file',
-    url: '/packs/ja-examples.csv',
-    fileFormat: 'csv',
-    origin: 'default',
-  },
-  {
-    id: 'default-ja-frequency',
-    languageId: 'ja',
-    category: 'frequency',
-    title: 'Japanese Frequency Ranks',
-    description: 'Word frequency ranks and bands for core Japanese vocabulary.',
-    sourceType: 'public-file',
-    url: '/packs/ja-frequency.csv',
-    fileFormat: 'csv',
-    origin: 'default',
-  },
-]);
+export const DEFAULT_BUNDLED_PACKS: readonly BundledPackDefinition[] = Object.freeze([]);
 
 function normalizePackUrlForCompare(rawUrl?: string): string {
   if (!rawUrl) return '';
@@ -360,25 +307,8 @@ export function discoverPacksFromGlobMap(
 }
 
 function getViteGlobbedPackUrls(): Record<string, string> {
-  try {
-    const globbed = import.meta.glob('/public/packs/**/*', {
-      query: '?url',
-      import: 'default',
-      eager: true,
-    }) as Record<string, string>;
-    if (!globbed || typeof globbed !== 'object') return {};
-    // Only auto-discover Japanese packs from public/packs/; non-Japanese languages use the hosted catalog.
-    const filtered: Record<string, string> = {};
-    for (const [k, v] of Object.entries(globbed)) {
-      const base = k.split('/').pop()?.toLowerCase() || '';
-      if (base.startsWith('ja-') || base.startsWith('ja_') || k.toLowerCase().includes('/packs/ja/')) {
-        filtered[k] = v;
-      }
-    }
-    return filtered;
-  } catch {
-    return {};
-  }
+  // All supported languages (including Japanese) use the hosted catalog rather than auto-discovered /packs/ja-* files.
+  return {};
 }
 
 let cachedManifestPacks: BundledPackDefinition[] | null = null;

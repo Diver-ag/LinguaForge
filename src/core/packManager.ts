@@ -1,7 +1,6 @@
 import {
   db,
   deleteJmdictInBatches,
-  type FrequencyEntryItem,
   type ImportRecord,
   type InstalledLanguagePackRecord,
 } from '../db/db';
@@ -11,12 +10,6 @@ import { STARTER_LEXICONS, type StarterLexiconEntry } from '../packs/starterData
 import { JAPANESE_DICTIONARY_SAMPLE } from '../packs/japanese/dictionaryData';
 import { invalidateMandarinLexiconCache } from '../packs/multilingualPack';
 import { logEvent } from './eventLogger';
-import { normalizeExactSpelling, normalizeLookupKey } from './textNormalize';
-import {
-  extractDictRowsFromTable,
-  extractFrequencyRowsFromTable,
-  parseDelimitedPackTable,
-} from './packCsvParser';
 import {
   PackLoadError,
   decompressGzipBytesToText,
@@ -735,6 +728,7 @@ export interface CustomLanguageImportOptions {
   fileUrl?: string;
   description?: string;
   version?: string;
+  format?: string;
   signal?: AbortSignal;
   skipInstalledPackUpdate?: boolean;
   workerStartupTimeoutMs?: number;
@@ -1006,13 +1000,13 @@ async function runImportInWorkerOrFallback(
 }
 
 /**
- * Import custom or hosted JSON, JSONL, CSV, TSV, GZ, or ZIP dictionary, frequency, or forms list
- * strictly for the specified active language pack.
+ * Import custom or hosted JSON, JSONL, CSV, TSV, GZ, or ZIP dictionary, frequency, forms, or kanji-levels file
+ * strictly for the specified language pack using the import worker (with automatic main-thread batched fallback).
  */
 export async function importCustomLanguageJsonOrCsv(
   languageId: string,
   content: string | Uint8Array | ArrayBuffer,
-  kind: 'dictionary' | 'frequency' | 'forms',
+  kind: 'dictionary' | 'frequency' | 'forms' | 'kanji-levels',
   fileName = 'custom-import',
   options?: CustomLanguageImportOptions
 ): Promise<CustomLanguageImportResult> {
@@ -1020,400 +1014,46 @@ export async function importCustomLanguageJsonOrCsv(
   throwIfAborted(signal);
   const resolvedSourceTag: 'hosted' | 'manual' | 'bundled' = options?.sourceTag || 'manual';
 
-  if (languageId !== 'ja' || kind === 'forms') {
-    const packMeta = getLanguagePack(languageId);
-    const request: FastPackImportRequest = {
-      languageId,
-      content,
-      kind,
-      fileName,
-      options: {
-        importId: options?.importId,
-        sourceTag: resolvedSourceTag,
-        hostedFileId: options?.hostedFileId,
-        manifestVersion: options?.manifestVersion,
-        sha256: options?.sha256,
-        variant: options?.variant,
-        fileUrl: options?.fileUrl,
-        description: options?.description,
-        version: options?.version,
-        skipInstalledPackUpdate: options?.skipInstalledPackUpdate,
-        defaultPackVersion: packMeta.packVersion || '1.0.0',
-      },
-    };
-
-    const result = await runImportInWorkerOrFallback(request, signal, options?.onProgress, {
-      workerStartupTimeoutMs: options?.workerStartupTimeoutMs,
-      importNoProgressTimeoutMs: options?.importNoProgressTimeoutMs,
-      forceMainThread: options?.forceMainThread,
-    });
-    await ensureDefaultDeck(languageId);
-    if (languageId === 'zh') {
-      invalidateMandarinLexiconCache();
-    }
-    await logEvent('custom_pack_imported', {
-      languageId,
-      kind,
-      importedCount: result.importedCount,
-      durationMs: result.durationMs,
-      sourceTag: resolvedSourceTag,
-      executionThread: result.executionThread,
-    });
-    return result;
-  }
-
-  options?.onProgress?.(5, `Decoding ${fileName}...`);
-
-  const detected = await detectAndDecodePackContent(content, {
-    packTitle: fileName,
-    filePath: fileName,
-  });
-  throwIfAborted(signal);
-
-  if (kind === 'frequency') {
-    const rawFreqRows: Array<{ word: string; rank: number }> = [];
-
-    if (detected.format === 'csv' || detected.format === 'tsv') {
-      const table = parseDelimitedPackTable(detected.text, fileName, 'frequency');
-      const extracted = extractFrequencyRowsFromTable(table);
-      for (const r of extracted) {
-        rawFreqRows.push({ word: r.word, rank: r.rank });
-      }
-    } else if (detected.format === 'jsonl') {
-      const lines = detected.text.split(/\r?\n/);
-      for (let idx = 0; idx < lines.length; idx++) {
-        const t = lines[idx].trim();
-        if (!t) continue;
-        let obj: any = null;
-        try {
-          obj = JSON.parse(t);
-        } catch (err: any) {
-          throw new Error(
-            `Failed to parse "${fileName}" (detected ${detected.detectedLabel}) on line ${idx + 1}: ${err?.message || 'invalid JSONL'}`
-          );
-        }
-        if (typeof obj === 'string') {
-          const w = normalizeExactSpelling(obj);
-          if (w) rawFreqRows.push({ word: w, rank: idx + 1 });
-        } else if (obj && typeof obj === 'object') {
-          const w = normalizeExactSpelling(String(obj.word ?? obj.expression ?? obj.text ?? obj.surface ?? obj.w ?? ''));
-          const r = Number(obj.rank ?? obj.frequencyRank ?? obj.freq ?? obj.f ?? idx + 1);
-          if (w && Number.isFinite(r) && r > 0) rawFreqRows.push({ word: w, rank: Math.round(r) });
-        }
-      }
-    } else if (detected.format === 'json') {
-      let data: any = null;
-      try {
-        data = JSON.parse(detected.text);
-      } catch (err: any) {
-        throw new Error(
-          `Failed to parse "${fileName}" (detected ${detected.detectedLabel}): ${err?.message || 'invalid JSON'}`
-        );
-      }
-      if (!data || typeof data !== 'object') {
-        throw new Error(
-          `Invalid frequency format in "${fileName}" (detected ${detected.detectedLabel}): expected JSON array or object.`
-        );
-      }
-      const list = Array.isArray(data)
-        ? data
-        : Array.isArray(data.entries)
-        ? data.entries
-        : Array.isArray(data.words)
-        ? data.words
-        : Array.isArray(data.items)
-        ? data.items
-        : null;
-
-      if (list) {
-        list.forEach((it: any, idx: number) => {
-          if (typeof it === 'string') {
-            const w = normalizeExactSpelling(it);
-            if (w) rawFreqRows.push({ word: w, rank: idx + 1 });
-          } else if (it && typeof it === 'object') {
-            const w = normalizeExactSpelling(String(it.word ?? it.expression ?? it.text ?? it.surface ?? it.w ?? ''));
-            const r = Number(it.rank ?? it.frequencyRank ?? it.freq ?? it.f ?? idx + 1);
-            if (w && Number.isFinite(r) && r > 0) rawFreqRows.push({ word: w, rank: Math.round(r) });
-          }
-        });
-      } else {
-        for (const [k, v] of Object.entries(data)) {
-          if (k === 'version' || k === 'kind') continue;
-          const w = normalizeExactSpelling(k);
-          const r = Number(v);
-          if (w && Number.isFinite(r) && r > 0) rawFreqRows.push({ word: w, rank: Math.round(r) });
-        }
-      }
-    } else {
-      throw new Error(
-        `Unsupported frequency format in "${fileName}" (detected ${detected.detectedLabel}).`
-      );
-    }
-
-    const dedupMap = new Map<string, { word: string; normalizedWord: string; rank: number }>();
-    for (const row of rawFreqRows) {
-      const exact = normalizeExactSpelling(row.word);
-      const normKey = normalizeLookupKey(exact, languageId);
-      if (!normKey || !Number.isFinite(row.rank) || row.rank <= 0) continue;
-      const prev = dedupMap.get(normKey);
-      if (!prev || row.rank < prev.rank) {
-        dedupMap.set(normKey, { word: exact, normalizedWord: normKey, rank: Math.round(row.rank) });
-      }
-    }
-
-    const uniqueRows = Array.from(dedupMap.values());
-    if (uniqueRows.length === 0) {
-      throw new Error(
-        `No valid frequency entries found in "${fileName}" (detected ${detected.detectedLabel}).`
-      );
-    }
-
-    const now = Date.now();
-    const importId =
-      options?.importId ||
-      (resolvedSourceTag === 'hosted'
-        ? `hosted-${languageId}-${options?.hostedFileId || 'frequency'}-${now}`
-        : `custom-${languageId}-frequency-${now}`);
-    const BATCH_SIZE = 2000;
-    for (let i = 0; i < uniqueRows.length; i += BATCH_SIZE) {
-      throwIfAborted(signal);
-      const slice = uniqueRows.slice(i, i + BATCH_SIZE);
-      const ids = slice.map((item) => `${languageId}:${item.normalizedWord}`);
-      const existingRows = await db.frequencyEntries.bulkGet(ids);
-      const toPut: FrequencyEntryItem[] = [];
-      for (let j = 0; j < slice.length; j++) {
-        const item = slice[j];
-        const existing = existingRows[j];
-        const ranksByImport: Record<string, number> = {
-          ...(existing?.ranksByImport || {}),
-          [importId]: item.rank,
-        };
-        const bestRank = Math.min(
-          ...Object.values(ranksByImport).filter((r): r is number => typeof r === 'number' && r > 0)
-        );
-        toPut.push({
-          id: ids[j],
-          languageCode: languageId,
-          word: existing?.word || item.word,
-          normalizedWord: item.normalizedWord,
-          rank: Number.isFinite(bestRank) ? bestRank : item.rank,
-          importIds: Array.from(new Set([...(existing?.importIds || []), importId])),
-          ranksByImport,
-          updatedAt: now,
-        });
-      }
-      await db.frequencyEntries.bulkPut(toPut);
-      const ratio = (i + slice.length) / Math.max(1, uniqueRows.length);
-      options?.onProgress?.(Math.min(95, 20 + Math.round(ratio * 75)), `Saving frequency ranks...`);
-    }
-
-    const langDictEntries = await db.jmdictEntries
-      .where('languageCode')
-      .equals(languageId)
-      .filter((r) => !r.kinds?.includes('sentences'))
-      .toArray();
-    const hasDictionary = langDictEntries.length > 0;
-    let matchedCount: number | undefined = undefined;
-    if (hasDictionary) {
-      const dictKeys = new Set<string>();
-      for (const e of langDictEntries) {
-        if (e.primaryWord) {
-          const k = normalizeLookupKey(e.primaryWord, languageId);
-          if (k) dictKeys.add(k);
-        }
-        for (const f of e.forms || []) {
-          const k = normalizeLookupKey(f, languageId);
-          if (k) dictKeys.add(k);
-        }
-      }
-      let matches = 0;
-      for (const row of uniqueRows) {
-        if (dictKeys.has(row.normalizedWord)) matches++;
-      }
-      matchedCount = matches;
-    }
-
-    const imp: ImportRecord = {
-      importId,
-      languageCode: languageId,
-      kind: 'frequency',
-      fileName,
-      fileSize: detected.sizeBytes,
-      fingerprint: options?.sha256 || `${importId}-${uniqueRows.length}`,
-      date: now,
-      entryCount: uniqueRows.length,
-      version: options?.version || options?.manifestVersion || 'custom',
-      description: options?.description || `${resolvedSourceTag === 'hosted' ? 'Hosted' : 'Custom'} frequency import (${fileName})`,
+  const packMeta = getLanguagePack(languageId);
+  const request: FastPackImportRequest = {
+    languageId,
+    content,
+    kind,
+    fileName,
+    format: options?.format,
+    options: {
+      importId: options?.importId,
       sourceTag: resolvedSourceTag,
       hostedFileId: options?.hostedFileId,
       manifestVersion: options?.manifestVersion,
       sha256: options?.sha256,
       variant: options?.variant,
       fileUrl: options?.fileUrl,
-    };
-    await db.imports.put(imp);
-    await ensureDefaultDeck(languageId);
-    options?.onProgress?.(100, 'Frequency list imported');
-    await logEvent('custom_pack_imported', { languageId, kind, importedCount: uniqueRows.length, sourceTag: resolvedSourceTag });
-    return {
-      importedCount: uniqueRows.length,
-      hasDictionary,
-      matchedCount,
-      importId,
-      fileSize: detected.sizeBytes,
-    };
-  }
-
-  // kind === 'dictionary' (Japanese path)
-  const parsedEntries: RawPackEntryInput[] = [];
-  let parsedForms: Record<string, string[]> = {};
-
-  if (detected.format === 'csv' || detected.format === 'tsv') {
-    const table = parseDelimitedPackTable(detected.text, fileName, 'common-dict');
-    const dictRows = extractDictRowsFromTable(table);
-    for (const r of dictRows) {
-      parsedEntries.push({
-        word: r.word,
-        readings: r.readings,
-        meanings: r.meanings,
-        partsOfSpeech: r.partsOfSpeech,
-        level: r.level,
-        frequencyRank: r.frequencyRank,
-      });
-    }
-  } else if (detected.format === 'jsonl') {
-    const lines = detected.text.split(/\r?\n/);
-    for (let idx = 0; idx < lines.length; idx++) {
-      const t = lines[idx].trim();
-      if (!t) continue;
-      let obj: unknown = null;
-      try {
-        obj = JSON.parse(t);
-      } catch (err: any) {
-        throw new Error(
-          `Failed to parse "${fileName}" (detected ${detected.detectedLabel}) on line ${idx + 1}: ${err?.message || 'invalid JSONL'}`
-        );
-      }
-      const norm = normalizeRawPackItem(obj, 'dictionary');
-      if (norm) parsedEntries.push(norm);
-    }
-  } else if (detected.format === 'json') {
-    let data: any = null;
-    try {
-      data = JSON.parse(detected.text);
-    } catch (err: any) {
-      throw new Error(
-        `Failed to parse "${fileName}" (detected ${detected.detectedLabel}): ${err?.message || 'invalid JSON'}`
-      );
-    }
-    if (!data || typeof data !== 'object') {
-      throw new Error(
-        `Invalid dictionary JSON in "${fileName}" (detected ${detected.detectedLabel}): expected JSON object or array.`
-      );
-    }
-    const isJmdict = !Array.isArray(data) && Array.isArray(data.words);
-    if (Array.isArray(data) || Array.isArray(data.entries) || isJmdict || Array.isArray(data.items)) {
-      const extracted = extractRawPackDataFromParsedJson(data, undefined, languageId);
-      parsedEntries.push(...extracted.entries);
-      parsedForms = extracted.forms;
-    } else {
-      const list: any[] = Object.entries(data).map(([word, val]: [string, any]) =>
-        typeof val === 'object' && val !== null
-          ? { word, ...val }
-          : { word, meanings: [String(val)] }
-      );
-      for (const item of list) {
-        const normalizedItem = normalizeRawPackItem(item, 'dictionary');
-        if (normalizedItem) {
-          parsedEntries.push(normalizedItem);
-        }
-      }
-    }
-  } else {
-    throw new Error(
-      `Unsupported dictionary format in "${fileName}" (detected ${detected.detectedLabel}).`
-    );
-  }
-
-  if (parsedEntries.length === 0) {
-    throw new Error(
-      `No valid vocabulary entries were found in "${fileName}" (detected ${detected.detectedLabel}).`
-    );
-  }
-
-  throwIfAborted(signal);
-  options?.onProgress?.(25, `Indexing ${parsedEntries.length.toLocaleString()} entries...`);
-
-  const now = Date.now();
-  const importId =
-    options?.importId ||
-    (resolvedSourceTag === 'hosted'
-      ? `hosted-${languageId}-${options?.hostedFileId || kind}-${now}`
-      : `custom-${languageId}-${kind}-${now}`);
-  const normalized = normalizeEntriesToJmdictItems(languageId, importId, parsedEntries, kind);
-
-  const imp: ImportRecord = {
-    importId,
-    languageCode: languageId,
-    kind,
-    fileName,
-    fileSize: detected.sizeBytes,
-    fingerprint: options?.sha256 || `${importId}-${normalized.length}`,
-    date: now,
-    entryCount: normalized.length,
-    version: options?.version || options?.manifestVersion || 'custom',
-    description: options?.description || `${resolvedSourceTag === 'hosted' ? 'Hosted' : 'Custom'} ${kind} import (${fileName})`,
-    sourceTag: resolvedSourceTag,
-    hostedFileId: options?.hostedFileId,
-    manifestVersion: options?.manifestVersion,
-    sha256: options?.sha256,
-    variant: options?.variant,
-    fileUrl: options?.fileUrl,
+      description: options?.description,
+      version: options?.version,
+      skipInstalledPackUpdate: options?.skipInstalledPackUpdate,
+      defaultPackVersion: packMeta.packVersion || '1.0.0',
+    },
   };
 
-  const BATCH_SIZE = 2000;
-  for (let i = 0; i < normalized.length; i += BATCH_SIZE) {
-    throwIfAborted(signal);
-    await db.jmdictEntries.bulkPut(normalized.slice(i, i + BATCH_SIZE));
-    const ratio = (i + BATCH_SIZE) / Math.max(1, normalized.length);
-    options?.onProgress?.(
-      Math.min(92, 30 + Math.round(Math.min(1, ratio) * 62)),
-      `Saving dictionary (${Math.min(i + BATCH_SIZE, normalized.length).toLocaleString()} / ${normalized.length.toLocaleString()})...`
-    );
-  }
-  if (Object.keys(parsedForms).length > 0) {
-    throwIfAborted(signal);
-    await storePackFormsInBatches(languageId, parsedForms, signal);
-  }
-
-  const totalCount = await db.jmdictEntries.where('languageCode').equals(languageId).count();
-
-  await db.transaction('rw', [db.imports, db.installedPacks], async () => {
-    await db.imports.put(imp);
-
-    if (!options?.skipInstalledPackUpdate) {
-      const existingPack = await db.installedPacks.get(languageId);
-      const packMeta = getLanguagePack(languageId);
-      await db.installedPacks.put({
-        languageId,
-        version: options?.manifestVersion || existingPack?.version || packMeta.packVersion || '1.0.0',
-        installedAt: existingPack?.installedAt || now,
-        updatedAt: now,
-        source:
-          resolvedSourceTag === 'hosted'
-            ? 'cloud'
-            : existingPack?.source || 'custom',
-        entryCount: totalCount,
-        sizeBytes: (existingPack?.sizeBytes || 0) + detected.sizeBytes,
-        subpacks: Array.from(new Set([...(existingPack?.subpacks || []), importId])),
-      });
-    }
+  const result = await runImportInWorkerOrFallback(request, signal, options?.onProgress, {
+    workerStartupTimeoutMs: options?.workerStartupTimeoutMs,
+    importNoProgressTimeoutMs: options?.importNoProgressTimeoutMs,
+    forceMainThread: options?.forceMainThread,
   });
-
   await ensureDefaultDeck(languageId);
-  options?.onProgress?.(100, 'Dictionary imported');
-  await logEvent('custom_pack_imported', { languageId, kind, importedCount: normalized.length, sourceTag: resolvedSourceTag });
-  return { importedCount: normalized.length, importId, fileSize: detected.sizeBytes };
+  if (languageId === 'zh') {
+    invalidateMandarinLexiconCache();
+  }
+  await logEvent('custom_pack_imported', {
+    languageId,
+    kind,
+    importedCount: result.importedCount,
+    durationMs: result.durationMs,
+    sourceTag: resolvedSourceTag,
+    executionThread: result.executionThread,
+  });
+  return result;
 }
 
 /**
@@ -1422,7 +1062,7 @@ export async function importCustomLanguageJsonOrCsv(
 export async function importCustomLanguageFile(
   languageId: string,
   file: File,
-  kind: 'dictionary' | 'frequency' | 'forms'
+  kind: 'dictionary' | 'frequency' | 'forms' | 'kanji-levels'
 ): Promise<CustomLanguageImportResult> {
   const buf = await file.arrayBuffer();
   return importCustomLanguageJsonOrCsv(languageId, new Uint8Array(buf), kind, file.name, {

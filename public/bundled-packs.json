@@ -1,46 +1,5 @@
 {
-  "version": "4.0.0",
-  "description": "Bundled Japanese offline language packs shipped with LinguaForge. Hosted catalog languages are configured via the hosted manifest.",
-  "packs": [
-    {
-      "id": "default-ja-core-dict",
-      "languageId": "ja",
-      "category": "core-dict",
-      "title": "Japanese Core Dictionary (v2.1)",
-      "description": "Core Japanese-English dictionary & inflection forms.",
-      "sourceType": "cloud-v2",
-      "url": "https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/ja.json.gz",
-      "fileFormat": "v2"
-    },
-    {
-      "id": "default-ja-kanji-levels",
-      "languageId": "ja",
-      "category": "kanji-levels",
-      "title": "Kanji & JLPT Levels Starter",
-      "description": "JLPT N5-N1 kanji characters with readings, meanings, and stroke counts.",
-      "sourceType": "public-file",
-      "url": "/packs/ja-kanji-levels.csv",
-      "fileFormat": "csv"
-    },
-    {
-      "id": "default-ja-examples",
-      "languageId": "ja",
-      "category": "examples",
-      "title": "Japanese Example Sentences",
-      "description": "Contextual Japanese-English sentence pairs linked to core vocabulary.",
-      "sourceType": "public-file",
-      "url": "/packs/ja-examples.csv",
-      "fileFormat": "csv"
-    },
-    {
-      "id": "default-ja-frequency",
-      "languageId": "ja",
-      "category": "frequency",
-      "title": "Japanese Frequency Ranks",
-      "description": "Word frequency ranks and bands for core Japanese vocabulary.",
-      "sourceType": "public-file",
-      "url": "/packs/ja-frequency.csv",
-      "fileFormat": "csv"
-    }
-  ]
+  "version": "5.0.0",
+  "description": "Custom bundled pack overrides. All supported languages including Japanese are provided by the hosted catalog.",
+  "packs": []
 }

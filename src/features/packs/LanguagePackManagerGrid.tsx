@@ -4,50 +4,34 @@ import { formatPackBytes } from '../../core/languagePack';
 import {
   db,
   type ImportRecord,
-  type InstalledLanguagePackRecord,
 } from '../../db/db';
 import { useAppStore } from '../../store/useAppStore';
 import {
-  DEFAULT_PACK_MANIFEST_URL,
-  checkPackUpdateAvailable,
-  clearLanguagePackCache,
-  fetchCloudPackManifest,
   getImportWorkerStatus,
   getInstalledPacksMap,
   importCustomLanguageFile,
-  installLanguagePack,
   isAbortError,
-  removeLanguagePack,
   subscribeImportWorkerStatus,
-  type CloudPackManifest,
   type ImportWorkerStatus,
-  type PackInstallProgress,
 } from '../../core/packManager';
 import {
-  BUNDLED_PACK_CATEGORY_LABELS,
-  findManualDuplicateForPack,
   getEffectiveBundledPacks,
   getInstalledBundledPacksMap,
-  installAllIncludedPacksForLanguage,
-  isFullDictionaryInstalledForLanguage,
-  retryFailedBundledPacks,
   type BundledPackDefinition,
-  type BundledPackFailure,
-  type BundledPackSkipped,
   type InstalledBundledPackStatus,
-  type LanguageBundleInstallProgress,
 } from '../../core/bundledPacks';
 import {
   DEFAULT_HOSTED_MANIFEST_URL,
-  MIN_DICTIONARY_ENTRIES_FOR_INSTALLED,
   checkAllHostedManifestFiles,
   computeHostedLanguageStatus,
   downloadHostedLanguageFiles,
   fetchHostedCatalogManifest,
   getCachedHostedManifest,
   getHostedFileDiagnostics,
+  installCommonHostedDictionary,
   installCompleteHostedDictionary,
   removeHostedLanguagePack,
+  removeManualDictionaryImports,
   resolveHostedFileUrl,
   subscribeHostedFileDiagnostics,
   testHostedLanguageFiles,
@@ -85,14 +69,6 @@ export interface LanguagePackManagerGridProps {
   compact?: boolean;
 }
 
-const SHORT_CATEGORY_NAMES: Record<string, string> = {
-  'core-dict': 'Core Dict',
-  'common-dict': 'Common Dict',
-  'kanji-levels': 'Kanji Levels',
-  examples: 'Examples',
-  frequency: 'Frequency',
-};
-
 export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = ({
   developerMode,
   onPacksChanged,
@@ -100,18 +76,13 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
 }) => {
   const { activeLanguageId, setActiveLanguage, refreshInstalledLanguages } = useAppStore();
   const allPacks = getAllLanguagePacks();
-  const japanesePack = getLanguagePack('ja');
 
-  // Japanese & legacy pack states
-  const [installedMap, setInstalledMap] = useState<Record<string, InstalledLanguagePackRecord>>({});
-  const [importsByLang, setImportsByLang] = useState<Record<string, ImportRecord[]>>({});
+  // Bundled registry overrides (empty by default; only shown in Developer Options if custom entries exist)
   const [bundledPacks, setBundledPacks] = useState<BundledPackDefinition[]>([]);
   const [removedDefaultIds, setRemovedDefaultIds] = useState<string[]>([]);
   const [installedBundlesMap, setInstalledBundlesMap] = useState<
     Record<string, InstalledBundledPackStatus>
   >({});
-  const [coveredPackIds, setCoveredPackIds] = useState<Set<string>>(new Set());
-  const [manifestData, setManifestData] = useState<CloudPackManifest | null>(null);
 
   // Hosted catalog state
   const [hostedManifest, setHostedManifest] = useState<HostedCatalogManifest | null>(null);
@@ -130,26 +101,12 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
 
   const [isLoading, setIsLoading] = useState(true);
 
-  // Japanese single / bundle progress & errors
-  const [progressByLang, setProgressByLang] = useState<Record<string, PackInstallProgress | null>>({});
-  const [bundleProgressByLang, setBundleProgressByLang] = useState<
-    Record<string, LanguageBundleInstallProgress | null>
-  >({});
-  const [errorByLang, setErrorByLang] = useState<Record<string, string | null>>({});
-  const [failedPacksByLang, setFailedPacksByLang] = useState<Record<string, BundledPackFailure[]>>({});
-  const [langNoticesByLang, setLangNoticesByLang] = useState<
-    Record<string, { skipped: BundledPackSkipped[]; warnings: string[] }>
-  >({});
-  const [confirmRemoveLang, setConfirmRemoveLang] = useState<string | null>(null);
-  const [removingLang, setRemovingLang] = useState<string | null>(null);
-  const abortControllersRef = useRef<Record<string, AbortController>>({});
-
-  // Hosted download progress, independent queue, per-file failures, menu & remove confirmation
+  // Hosted download progress, independent JA & non-JA lanes, per-file failures, menu & confirmations
   interface HostedJobRequest {
     code: string;
     lang: HostedCatalogLanguage;
     filesOverride?: HostedCatalogFile[];
-    mode: 'default' | 'complete' | 'retry';
+    mode: 'default' | 'complete' | 'common' | 'retry';
   }
 
   const [hostedProgressByCode, setHostedProgressByCode] = useState<
@@ -164,7 +121,10 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
   const [confirmRemoveHostedCode, setConfirmRemoveHostedCode] = useState<string | null>(null);
   const [includeManualOnRemove, setIncludeManualOnRemove] = useState<boolean>(false);
   const [removingHostedCode, setRemovingHostedCode] = useState<string | null>(null);
+  const [confirmReplaceManualCode, setConfirmReplaceManualCode] = useState<string | null>(null);
+  const [replacingManualCode, setReplacingManualCode] = useState<string | null>(null);
   const hostedAbortRef = useRef<Record<string, AbortController>>({});
+  const activeJaJobRef = useRef<{ code: string; token: number } | null>(null);
   const activeHostedJobRef = useRef<{ code: string; token: number } | null>(null);
   const queuedHostedJobsRef = useRef<HostedJobRequest[]>([]);
   const jobTokenCounterRef = useRef<number>(0);
@@ -188,7 +148,6 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
   const [expandedDevLang, setExpandedDevLang] = useState<Record<string, boolean>>({});
   const [devEntryCounts, setDevEntryCounts] = useState<Record<string, number>>({});
   const [devStatusMsg, setDevStatusMsg] = useState<Record<string, string | null>>({});
-  const [overwriteManualImports, setOverwriteManualImports] = useState(false);
 
   const [isCheckingHostedFiles, setIsCheckingHostedFiles] = useState(false);
   const [checkHostedProgress, setCheckHostedProgress] = useState<{
@@ -231,14 +190,12 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
 
     const statuses: Record<string, HostedLanguageDeviceStatus> = {};
     await Promise.all(
-      manifest.languages
-        .filter((l) => l.code !== 'ja')
-        .map(async (lang) => {
-          statuses[lang.code] = await computeHostedLanguageStatus(
-            lang,
-            byLang[lang.code] || []
-          );
-        })
+      manifest.languages.map(async (lang) => {
+        statuses[lang.code] = await computeHostedLanguageStatus(
+          lang,
+          byLang[lang.code] || []
+        );
+      })
     );
     setHostedStatusByCode(statuses);
   }, []);
@@ -246,64 +203,21 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
   const loadPackStates = useCallback(
     async (fetchRemoteManifest = false) => {
       try {
-        const [map, allImports, effectiveBundle, installedBundles, cachedHosted] =
-          await Promise.all([
-            getInstalledPacksMap(),
-            db.imports.toArray().catch(() => [] as ImportRecord[]),
-            getEffectiveBundledPacks({ skipRemoteManifest: !fetchRemoteManifest }),
-            getInstalledBundledPacksMap(),
-            getCachedHostedManifest(),
-          ]);
+        const [effectiveBundle, installedBundles, cachedHosted] = await Promise.all([
+          getEffectiveBundledPacks({ skipRemoteManifest: !fetchRemoteManifest }),
+          getInstalledBundledPacksMap(),
+          getCachedHostedManifest(),
+        ]);
 
-        setInstalledMap(map);
         setBundledPacks(effectiveBundle.packs);
         setRemovedDefaultIds(effectiveBundle.removedDefaultIds);
         setInstalledBundlesMap(installedBundles);
-
-        const groupedImports: Record<string, ImportRecord[]> = {};
-        for (const imp of allImports) {
-          if (!groupedImports[imp.languageCode]) groupedImports[imp.languageCode] = [];
-          groupedImports[imp.languageCode].push(imp);
-        }
-        setImportsByLang(groupedImports);
 
         if (cachedHosted?.manifest && !fetchRemoteManifest) {
           setHostedManifest(cachedHosted.manifest);
           setHostedManifestUrl(cachedHosted.manifestUrl);
           await refreshHostedStatuses(cachedHosted.manifest);
         }
-
-        // Compute Japanese bundled pack coverage
-        const covered = new Set<string>();
-        const fullDictByLang: Record<string, boolean> = {};
-        const bundleLangIds = Array.from(
-          new Set(effectiveBundle.packs.map((bp) => bp.languageId))
-        );
-        await Promise.all(
-          bundleLangIds.map(async (langId) => {
-            const res = await isFullDictionaryInstalledForLanguage(langId).catch(() => ({
-              installed: false,
-            }));
-            fullDictByLang[langId] = res.installed;
-          })
-        );
-        await Promise.all(
-          effectiveBundle.packs.map(async (bp) => {
-            if (installedBundles[bp.id]) {
-              covered.add(bp.id);
-              return;
-            }
-            if (bp.category === 'common-dict' && fullDictByLang[bp.languageId]) {
-              covered.add(bp.id);
-              return;
-            }
-            const manualDup = await findManualDuplicateForPack(bp).catch(() => null);
-            if (manualDup) {
-              covered.add(bp.id);
-            }
-          })
-        );
-        setCoveredPackIds(covered);
 
         if (developerMode) {
           const counts: Record<string, number> = {};
@@ -319,13 +233,7 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
         }
 
         if (fetchRemoteManifest) {
-          const [jaRemote, hostedRes] = await Promise.all([
-            fetchCloudPackManifest(DEFAULT_PACK_MANIFEST_URL).catch(() => null),
-            fetchHostedCatalogManifest().catch(() => null),
-          ]);
-          if (jaRemote) {
-            setManifestData(jaRemote);
-          }
+          const hostedRes = await fetchHostedCatalogManifest().catch(() => null);
           if (hostedRes) {
             setHostedManifest(hostedRes.manifest);
             hostedManifestRef.current = hostedRes.manifest;
@@ -367,7 +275,6 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     return () => {
       unsubWorker();
       unsubDiag();
-      Object.values(abortControllersRef.current).forEach((ctrl) => ctrl.abort());
       Object.values(hostedAbortRef.current).forEach((ctrl) => ctrl.abort());
       Object.values(testLangAbortRef.current).forEach((ctrl) => ctrl.abort());
       checkHostedAbortRef.current?.abort();
@@ -391,235 +298,7 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
   }, [openMenuCode]);
 
   // =========================================================================
-  // Japanese Handlers (preserved unchanged)
-  // =========================================================================
-
-  const handleDownloadOrUpdateJa = async (
-    mode: 'cloud-strict' | 'starter' = 'cloud-strict'
-  ) => {
-    const langId = 'ja';
-    const existingCtrl = abortControllersRef.current[langId];
-    if (existingCtrl) existingCtrl.abort();
-
-    const controller = new AbortController();
-    abortControllersRef.current[langId] = controller;
-
-    setErrorByLang((prev) => ({ ...prev, [langId]: null }));
-    setProgressByLang((prev) => ({
-      ...prev,
-      [langId]: {
-        percent: 4,
-        stage: mode === 'starter' ? 'Installing offline starter...' : 'Starting cloud download...',
-      },
-    }));
-
-    try {
-      await installLanguagePack(langId, {
-        signal: controller.signal,
-        mode,
-        onProgress: (prog) => {
-          setProgressByLang((prev) => ({ ...prev, [langId]: prog }));
-        },
-      });
-
-      await refreshInstalledLanguages();
-      await loadPackStates(false);
-      onPacksChanged?.();
-      setProgressByLang((prev) => ({ ...prev, [langId]: null }));
-    } catch (err: any) {
-      setProgressByLang((prev) => ({ ...prev, [langId]: null }));
-      if (!isAbortError(err)) {
-        setErrorByLang((prev) => ({
-          ...prev,
-          [langId]: err?.message || 'Download failed. Please retry.',
-        }));
-      }
-    } finally {
-      delete abortControllersRef.current[langId];
-    }
-  };
-
-  const handleInstallJapaneseBundle = async (
-    mode: 'auto' | 'cloud-strict' | 'starter' = 'auto',
-    overwriteOverride?: boolean
-  ) => {
-    const langId = 'ja';
-    const existingCtrl = abortControllersRef.current[langId];
-    if (existingCtrl) existingCtrl.abort();
-
-    const controller = new AbortController();
-    abortControllersRef.current[langId] = controller;
-
-    const langBundles = bundledPacks.filter((p) => p.languageId === langId);
-    const firstPack = langBundles[0];
-    setErrorByLang((prev) => ({ ...prev, [langId]: null }));
-    setFailedPacksByLang((prev) => ({ ...prev, [langId]: [] }));
-    if (firstPack) {
-      setBundleProgressByLang((prev) => ({
-        ...prev,
-        [langId]: {
-          languageId: langId,
-          currentIndex: 1,
-          totalCount: langBundles.length,
-          currentPack: firstPack,
-          percent: 4,
-          stage: `Installing 1 of ${langBundles.length}: ${firstPack.title}...`,
-        },
-      }));
-    }
-
-    try {
-      const res = await installAllIncludedPacksForLanguage(langId, {
-        signal: controller.signal,
-        mode,
-        overwriteManualImports: overwriteOverride ?? overwriteManualImports,
-        onProgress: (prog) => {
-          setBundleProgressByLang((prev) => ({ ...prev, [langId]: prog }));
-        },
-      });
-
-      await refreshInstalledLanguages();
-      await loadPackStates(false);
-      onPacksChanged?.();
-      setBundleProgressByLang((prev) => ({ ...prev, [langId]: null }));
-
-      setFailedPacksByLang((prev) => ({ ...prev, [langId]: res.failedPacks }));
-      setLangNoticesByLang((prev) => ({
-        ...prev,
-        [langId]: { skipped: res.skippedPacks, warnings: res.warnings },
-      }));
-
-      if (res.failedPacks.length > 0) {
-        const okCount = res.installedCount + res.skippedPacks.length;
-        setErrorByLang((prev) => ({
-          ...prev,
-          [langId]: `${okCount} of ${res.totalPacks} installed. ${res.failedPacks.length} failed: ${res.failedPacks
-            .map((f) => f.error)
-            .join(' • ')}`,
-        }));
-      }
-    } catch (err: any) {
-      setBundleProgressByLang((prev) => ({ ...prev, [langId]: null }));
-      if (!isAbortError(err)) {
-        setErrorByLang((prev) => ({
-          ...prev,
-          [langId]: err?.message || 'Bundle installation failed. Please retry.',
-        }));
-      }
-    } finally {
-      delete abortControllersRef.current[langId];
-    }
-  };
-
-  const handleRetryJapaneseFailed = async () => {
-    const langId = 'ja';
-    const failures = failedPacksByLang[langId] || [];
-    if (failures.length === 0) {
-      await handleInstallJapaneseBundle('auto');
-      return;
-    }
-
-    const existingCtrl = abortControllersRef.current[langId];
-    if (existingCtrl) existingCtrl.abort();
-    const controller = new AbortController();
-    abortControllersRef.current[langId] = controller;
-
-    setErrorByLang((prev) => ({ ...prev, [langId]: null }));
-    setBundleProgressByLang((prev) => ({
-      ...prev,
-      [langId]: {
-        languageId: langId,
-        currentIndex: 1,
-        totalCount: failures.length,
-        currentPack: failures[0].pack,
-        percent: 5,
-        stage: `Retrying 1 of ${failures.length}: ${failures[0].pack.title}...`,
-      },
-    }));
-
-    try {
-      const res = await retryFailedBundledPacks(failures, {
-        signal: controller.signal,
-        mode: 'auto',
-        overwriteManualImports,
-        onProgress: ({ completed, total, currentTitle }) => {
-          setBundleProgressByLang((prev) => ({
-            ...prev,
-            [langId]: {
-              languageId: langId,
-              currentIndex: Math.min(total, completed + 1),
-              totalCount: total,
-              currentPack: failures[Math.min(failures.length - 1, completed)].pack,
-              percent: Math.max(5, Math.round((completed / Math.max(1, total)) * 100)),
-              stage: `Retrying ${Math.min(total, completed + 1)} of ${total}: ${currentTitle}...`,
-            },
-          }));
-        },
-      });
-
-      await refreshInstalledLanguages();
-      await loadPackStates(false);
-      onPacksChanged?.();
-      setBundleProgressByLang((prev) => ({ ...prev, [langId]: null }));
-      setFailedPacksByLang((prev) => ({ ...prev, [langId]: res.failedPacks }));
-
-      if (res.failedPacks.length > 0) {
-        setErrorByLang((prev) => ({
-          ...prev,
-          [langId]: `${res.summaryText} (${res.failedPacks.map((f) => f.error).join(' • ')})`,
-        }));
-      }
-    } catch (err: any) {
-      setBundleProgressByLang((prev) => ({ ...prev, [langId]: null }));
-      if (!isAbortError(err)) {
-        setErrorByLang((prev) => ({
-          ...prev,
-          [langId]: err?.message || 'Retry failed.',
-        }));
-      }
-    } finally {
-      delete abortControllersRef.current[langId];
-    }
-  };
-
-  const handleCancelJapaneseDownload = () => {
-    const ctrl = abortControllersRef.current['ja'];
-    if (ctrl) {
-      ctrl.abort();
-      delete abortControllersRef.current['ja'];
-    }
-    setProgressByLang((prev) => ({ ...prev, ja: null }));
-    setBundleProgressByLang((prev) => ({ ...prev, ja: null }));
-  };
-
-  const handleRemoveJapanesePack = async () => {
-    const langId = 'ja';
-    setRemovingLang(langId);
-    setConfirmRemoveLang(null);
-    setErrorByLang((prev) => ({ ...prev, [langId]: null }));
-    setFailedPacksByLang((prev) => ({ ...prev, [langId]: [] }));
-    setLangNoticesByLang((prev) => {
-      const next = { ...prev };
-      delete next[langId];
-      return next;
-    });
-    try {
-      await removeLanguagePack(langId);
-      await refreshInstalledLanguages();
-      await loadPackStates(false);
-      onPacksChanged?.();
-    } catch (err: any) {
-      setErrorByLang((prev) => ({
-        ...prev,
-        [langId]: err?.message || 'Failed to remove language pack.',
-      }));
-    } finally {
-      setRemovingLang(null);
-    }
-  };
-
-  // =========================================================================
-  // Hosted Catalog Handlers (Independent Per-Language Queue)
+  // Hosted Catalog Handlers (Independent JA lane + Sequential Queue for others)
   // =========================================================================
 
   const formatInitialDownloadStage = (sizeBytes: number): string => {
@@ -647,8 +326,10 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     if (!manifest) return;
 
     const { lang, filesOverride, mode } = job;
+    const isJaLane = lang.code === 'ja';
+    const laneRef = isJaLane ? activeJaJobRef : activeHostedJobRef;
     const token = ++jobTokenCounterRef.current;
-    activeHostedJobRef.current = { code: lang.code, token };
+    laneRef.current = { code: lang.code, token };
 
     const controller = new AbortController();
     hostedAbortRef.current[lang.code] = controller;
@@ -670,6 +351,8 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
       filesOverride ||
       (mode === 'complete'
         ? lang.files.filter((f) => f.kind === 'dictionary' && f.variant === 'full')
+        : mode === 'common'
+        ? lang.files.filter((f) => f.kind === 'dictionary' && f.variant === 'common')
         : lang.files.filter((f) => f.installByDefault));
     const firstFile = targetFiles[0];
     const initialTotalBytes = firstFile?.sizeBytes || lang.defaultDownloadBytes || 0;
@@ -692,25 +375,29 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     }));
 
     try {
+      const onProg = (prog: HostedFileDownloadProgress) => {
+        if (laneRef.current?.token !== token) return;
+        setHostedProgressByCode((prev) => ({ ...prev, [lang.code]: prog }));
+      };
+
       const res =
         mode === 'complete'
           ? await installCompleteHostedDictionary(lang, manifest, manifestUrl, {
               signal: controller.signal,
-              onProgress: (prog) => {
-                if (activeHostedJobRef.current?.token !== token) return;
-                setHostedProgressByCode((prev) => ({ ...prev, [lang.code]: prog }));
-              },
+              onProgress: onProg,
+            })
+          : mode === 'common'
+          ? await installCommonHostedDictionary(lang, manifest, manifestUrl, {
+              signal: controller.signal,
+              onProgress: onProg,
             })
           : await downloadHostedLanguageFiles(lang, manifest, manifestUrl, {
               filesToInstall: filesOverride,
               signal: controller.signal,
-              onProgress: (prog) => {
-                if (activeHostedJobRef.current?.token !== token) return;
-                setHostedProgressByCode((prev) => ({ ...prev, [lang.code]: prog }));
-              },
+              onProgress: onProg,
             });
 
-      if (activeHostedJobRef.current?.token !== token) return;
+      if (laneRef.current?.token !== token) return;
 
       setHostedProgressByCode((prev) => ({ ...prev, [lang.code]: null }));
 
@@ -739,7 +426,7 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
       await loadPackStates(false);
       onPacksChanged?.();
     } catch (err) {
-      if (activeHostedJobRef.current?.token !== token) return;
+      if (laneRef.current?.token !== token) return;
       setHostedProgressByCode((prev) => ({ ...prev, [lang.code]: null }));
       if (!isAbortError(err)) {
         const msg =
@@ -756,11 +443,13 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
         }
       }
     } finally {
-      if (activeHostedJobRef.current?.token === token) {
+      if (laneRef.current?.token === token) {
         delete hostedAbortRef.current[lang.code];
-        activeHostedJobRef.current = null;
+        laneRef.current = null;
         setHostedProgressByCode((prev) => ({ ...prev, [lang.code]: null }));
-        pumpHostedQueue();
+        if (!isJaLane) {
+          pumpHostedQueue();
+        }
       }
     }
   };
@@ -769,6 +458,7 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     if (!hostedManifestRef.current || jobs.length === 0) return;
     setHostedBatchNotice(null);
 
+    let addedToQueue = false;
     for (const job of jobs) {
       // Clear errors immediately for queued/started language
       setHostedFailuresByCode((prev) => {
@@ -783,7 +473,14 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
         };
       });
 
-      // Ignore if already active with same language
+      // Japanese runs on its own non-blocking lane immediately
+      if (job.code === 'ja') {
+        if (activeJaJobRef.current?.code === 'ja') continue;
+        void startHostedJobNow(job);
+        continue;
+      }
+
+      // Ignore if already active in the non-JA sequential lane
       if (activeHostedJobRef.current?.code === job.code) {
         continue;
       }
@@ -794,10 +491,13 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
       } else {
         queuedHostedJobsRef.current.push(job);
       }
+      addedToQueue = true;
     }
 
-    setQueuedHostedJobs([...queuedHostedJobsRef.current]);
-    pumpHostedQueue();
+    if (addedToQueue) {
+      setQueuedHostedJobs([...queuedHostedJobsRef.current]);
+      pumpHostedQueue();
+    }
   };
 
   const handleDownloadHostedLanguage = (
@@ -828,6 +528,20 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     ]);
   };
 
+  const handleInstallCommonDictionary = (lang: HostedCatalogLanguage) => {
+    const commonFile = lang.files.find(
+      (f) => f.kind === 'dictionary' && f.variant === 'common'
+    );
+    if (!commonFile) return;
+    enqueueHostedJobs([
+      {
+        code: lang.code,
+        lang,
+        mode: 'common',
+      },
+    ]);
+  };
+
   const handleUpdateHostedLanguage = (lang: HostedCatalogLanguage) => {
     const status = hostedStatusByCode[lang.code];
     if (!status || status.filesToUpdate.length === 0) return;
@@ -837,21 +551,46 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
   const handleDownloadSelected = () => {
     if (!hostedManifest || selectedHostedCodes.size === 0) return;
 
-    const targetLangs = hostedManifest.languages.filter(
-      (l) => l.code !== 'ja' && selectedHostedCodes.has(l.code)
+    const targetLangs = hostedManifest.languages.filter((l) =>
+      selectedHostedCodes.has(l.code)
     );
     if (targetLangs.length === 0) return;
 
-    enqueueHostedJobs(
-      targetLangs.map((lang) => ({
-        code: lang.code,
-        lang,
-        mode: 'default' as const,
-      }))
-    );
+    const blockedManual = targetLangs.filter((l) => {
+      const st = hostedStatusByCode[l.code];
+      return Boolean(st?.hasManualQualifiedDictionary && (st?.hostedImports.length || 0) === 0);
+    });
+    const eligible = targetLangs.filter((l) => !blockedManual.some((b) => b.code === l.code));
+
+    if (eligible.length > 0) {
+      enqueueHostedJobs(
+        eligible.map((lang) => ({
+          code: lang.code,
+          lang,
+          mode: 'default' as const,
+        }))
+      );
+    }
+
+    if (blockedManual.length > 0) {
+      setHostedBatchNotice(
+        `Skipped ${blockedManual
+          .map((l) => l.name)
+          .join(', ')} (already installed from your own imports). Use "Replace with the hosted version" in Developer Options.`
+      );
+    }
   };
 
   const handleCancelHostedLanguage = (code: string) => {
+    if (code === 'ja') {
+      const ctrl = hostedAbortRef.current['ja'];
+      delete hostedAbortRef.current['ja'];
+      activeJaJobRef.current = null;
+      ctrl?.abort();
+      setHostedProgressByCode((prev) => ({ ...prev, ja: null }));
+      return;
+    }
+
     // 1. Remove from queue if pending
     const wasQueued = queuedHostedJobsRef.current.some((q) => q.code === code);
     if (wasQueued) {
@@ -876,6 +615,20 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
       delete hostedAbortRef.current[code];
     }
     setHostedProgressByCode((prev) => ({ ...prev, [code]: null }));
+  };
+
+  const handleConfirmReplaceManualWithHosted = async (lang: HostedCatalogLanguage) => {
+    setReplacingManualCode(lang.code);
+    try {
+      await removeManualDictionaryImports(lang.code);
+      setConfirmReplaceManualCode(null);
+      await refreshInstalledLanguages();
+      await loadPackStates(false);
+      onPacksChanged?.();
+      handleDownloadHostedLanguage(lang);
+    } finally {
+      setReplacingManualCode(null);
+    }
   };
 
   const handleConfirmRemoveHosted = async (langCode: string) => {
@@ -1020,15 +773,6 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     }
   };
 
-  const handleClearCache = async (langId: string) => {
-    await clearLanguagePackCache(langId);
-    await loadPackStates(false);
-    setDevStatusMsg((prev) => ({
-      ...prev,
-      [langId]: 'Pack asset cache cleared.',
-    }));
-  };
-
   const toggleSelectHostedCode = (code: string) => {
     setSelectedHostedCodes((prev) => {
       const next = new Set(prev);
@@ -1038,28 +782,9 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     });
   };
 
-  // Compute Japanese card status ("Installed" requires a dictionary-kind import with >= 10,000 entries)
-  const jaInstalled = installedMap['ja'];
-  const jaImports = importsByLang['ja'] || [];
-  const jaHasQualifiedDictionary = jaImports.some(
-    (imp) =>
-      imp.kind === 'dictionary' &&
-      (imp.entryCount || 0) >= MIN_DICTIONARY_ENTRIES_FOR_INSTALLED
-  );
-  const jaBundledPacks = bundledPacks.filter((bp) => bp.languageId === 'ja');
-  const jaInstalledSubCount = jaBundledPacks.filter(
-    (bp) => Boolean(installedBundlesMap[bp.id]) || coveredPackIds.has(bp.id)
-  ).length;
-  const jaIsInstalled = jaHasQualifiedDictionary;
-  const jaHasAnyData = jaImports.length > 0 || Boolean(jaInstalled) || jaInstalledSubCount > 0;
-  const jaIsPartial = !jaIsInstalled && jaHasAnyData;
-  const jaManifestItem = manifestData?.packs?.['ja'];
-  const jaUpdateAvailable =
-    jaIsInstalled && checkPackUpdateAvailable(jaInstalled, jaManifestItem?.version);
+  const hostedLanguages = hostedManifest?.languages || [];
 
-  const hostedLanguages = (hostedManifest?.languages || []).filter((l) => l.code !== 'ja');
-
-  // Selected combined size & low storage check
+  // Selected combined download size & storage requirement (Japanese ~10x download size)
   const selectedTotalBytes = hostedLanguages.reduce((sum, lang) => {
     if (!selectedHostedCodes.has(lang.code)) return sum;
     const st = hostedStatusByCode[lang.code];
@@ -1069,22 +794,33 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
     return sum + lang.defaultDownloadBytes;
   }, 0);
 
+  const selectedRequiredStorageBytes = hostedLanguages.reduce((sum, lang) => {
+    if (!selectedHostedCodes.has(lang.code)) return sum;
+    const st = hostedStatusByCode[lang.code];
+    const dl =
+      st?.isInstalled && st.filesToUpdate.length > 0
+        ? st.filesToUpdate.reduce((s, f) => s + f.sizeBytes, 0)
+        : lang.defaultDownloadBytes;
+    return sum + (lang.code === 'ja' ? dl * 10 : dl);
+  }, 0);
+
   const lowStorageWarning =
-    storageEstimate && selectedHostedCodes.size > 0 && storageEstimate.free < selectedTotalBytes
+    storageEstimate &&
+    selectedHostedCodes.size > 0 &&
+    storageEstimate.free < selectedRequiredStorageBytes
       ? `Low storage: ~${formatPackBytes(storageEstimate.free)} free, ${formatPackBytes(
-          selectedTotalBytes
+          selectedRequiredStorageBytes
         )} required for selected languages.`
       : null;
 
   const installedHostedCount = hostedLanguages.filter((l) =>
     Boolean(hostedStatusByCode[l.code]?.hasQualifiedDictionary)
   ).length;
-  const totalDisplayedLangs = 1 + (hostedLanguages.length > 0 ? hostedLanguages.length : allPacks.length - 1);
-  const totalInstalledDisplayCount =
-    (jaIsInstalled ? 1 : 0) + installedHostedCount;
+  const totalDisplayedLangs =
+    hostedLanguages.length > 0 ? hostedLanguages.length : allPacks.length;
+  const totalInstalledDisplayCount = installedHostedCount;
 
   const queuedCodesSet = new Set(queuedHostedJobs.map((j) => j.code));
-  const anyJaBusy = Boolean(progressByLang['ja']) || Boolean(bundleProgressByLang['ja']);
 
   return (
     <div className="space-y-4">
@@ -1198,451 +934,14 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
             compact ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
           }`}
         >
-          {/* 1. Japanese Card (preserved unchanged) */}
-          {(() => {
-            const pack = japanesePack;
-            const isActive = activeLanguageId === 'ja';
-            const singleProgress = progressByLang['ja'];
-            const bundleProgress = bundleProgressByLang['ja'];
-            const activeProgress = bundleProgress
-              ? { percent: bundleProgress.percent, stage: bundleProgress.stage }
-              : singleProgress;
-            const errorMsg = errorByLang['ja'];
-            const langFailures = failedPacksByLang['ja'] || [];
-            const langNotice = langNoticesByLang['ja'];
-            const isConfirmingRemove = confirmRemoveLang === 'ja';
-            const isRemoving = removingLang === 'ja';
-            const devOpen = Boolean(expandedDevLang['ja']);
-
-            const uninstalledSubCount = jaBundledPacks.length - jaInstalledSubCount;
-            const categorySummary = jaBundledPacks
-              .map(
-                (bp) =>
-                  SHORT_CATEGORY_NAMES[bp.category] ||
-                  BUNDLED_PACK_CATEGORY_LABELS[bp.category]
-              )
-              .filter((v, idx, arr) => arr.indexOf(v) === idx)
-              .join(', ');
-
-            const byteSize =
-              jaManifestItem?.sizeBytes ?? jaInstalled?.sizeBytes ?? pack.packSizeBytes;
-            const displaySize =
-              byteSize && byteSize > 0
-                ? formatPackBytes(byteSize)
-                : pack.packSizeFormatted || '15.0 MB';
-
-            const statusText = activeProgress
-              ? `Installing · ${activeProgress.percent}%`
-              : jaUpdateAvailable
-              ? 'Update Available'
-              : jaIsPartial
-              ? 'Partially installed'
-              : jaIsInstalled
-              ? 'Installed'
-              : 'Not Installed';
-
-            const skippedForLang = langNotice?.skipped || [];
-            const manualSkippedForLang = skippedForLang.filter(
-              (s) => s.reason === 'manual-duplicate'
-            );
-
-            return (
-              <div
-                key="ja"
-                data-testid="pack-card-ja"
-                className={`rounded-2xl border p-4 bg-[var(--surface)] flex flex-col justify-between gap-4 transition ${
-                  isActive
-                    ? 'border-indigo-500 ring-1 ring-indigo-500/25'
-                    : 'border-[var(--border)]'
-                }`}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="text-2xl leading-none shrink-0" aria-hidden="true">
-                        {pack.flagEmoji}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="font-bold text-sm text-[var(--text)] truncate">
-                          {pack.nativeName}
-                        </div>
-                        <div className="text-xs text-[var(--text-muted)] truncate">
-                          {pack.name}
-                        </div>
-                      </div>
-                    </div>
-
-                    {isActive && (
-                      <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 shrink-0">
-                        Active
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5 text-xs tabular-nums">
-                    <span
-                      className={`inline-flex items-center gap-1 font-semibold ${
-                        activeProgress
-                          ? 'text-indigo-600 dark:text-indigo-400'
-                          : jaUpdateAvailable || jaIsPartial
-                          ? 'text-amber-600 dark:text-amber-400'
-                          : jaIsInstalled
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-[var(--text-muted)]'
-                      }`}
-                    >
-                      {jaIsPartial && !activeProgress && !jaUpdateAvailable && (
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      )}
-                      {jaIsInstalled &&
-                        !jaIsPartial &&
-                        !activeProgress &&
-                        !jaUpdateAvailable && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
-                      <span>{statusText}</span>
-                    </span>
-                    <span aria-hidden="true" className="text-[var(--text-muted)]">
-                      ·
-                    </span>
-                    <span className="text-[var(--text-muted)]">{displaySize}</span>
-                  </div>
-
-                  {jaBundledPacks.length > 0 && (
-                    <div className="text-[11px] text-[var(--text-muted)] tabular-nums leading-snug">
-                      <span className="font-semibold text-[var(--text-secondary)]">
-                        {jaBundledPacks.length} included{' '}
-                        {jaBundledPacks.length === 1 ? 'pack' : 'packs'}:
-                      </span>{' '}
-                      {categorySummary}
-                    </div>
-                  )}
-
-                  {activeProgress && (
-                    <div className="space-y-1 pt-1">
-                      <div className="w-full h-1.5 rounded-full bg-[var(--surface-muted)] overflow-hidden">
-                        <div
-                          className="h-full bg-indigo-600 transition-all duration-150"
-                          style={{
-                            width: `${Math.max(4, Math.min(100, activeProgress.percent))}%`,
-                          }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] gap-2">
-                        <span className="truncate">{activeProgress.stage}</span>
-                        <span className="font-mono tabular-nums shrink-0">
-                          {activeProgress.percent}%
-                        </span>
-                      </div>
-                    </div>
-                  )}
-
-                  {(skippedForLang.length > 0 || (langNotice?.warnings.length || 0) > 0) && (
-                    <div className="space-y-1 text-[10px]">
-                      {skippedForLang.length > 0 && (
-                        <div className="space-y-1.5">
-                          <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium leading-snug">
-                            Japanese is ready. Your imported data already covers the included packs.
-                          </div>
-                          {developerMode && (
-                            <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 space-y-1">
-                              <ul className="space-y-0.5 list-disc pl-3.5">
-                                {skippedForLang.map((s) => (
-                                  <li key={s.pack.id}>{s.details}</li>
-                                ))}
-                              </ul>
-                              {manualSkippedForLang.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleInstallJapaneseBundle('auto', true)}
-                                  className="font-bold underline"
-                                >
-                                  Install anyway (overwrite manual)
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                      {langNotice?.warnings.map((w, idx) => (
-                        <div key={idx} className="text-amber-700 dark:text-amber-300">
-                          {w}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {errorMsg && (
-                    <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300 space-y-2">
-                      <div className="flex items-start gap-1.5">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                        <span className="leading-snug break-words">{errorMsg}</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-3 font-bold">
-                        {langFailures.length > 0 ? (
-                          <button
-                            type="button"
-                            onClick={handleRetryJapaneseFailed}
-                            className="underline"
-                          >
-                            Retry Failed ({langFailures.length})
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            jaBundledPacks.length > 0
-                              ? handleInstallJapaneseBundle('auto')
-                              : handleDownloadOrUpdateJa('cloud-strict')
-                          }
-                          className="underline"
-                        >
-                          {langFailures.length > 0 ? 'Retry All' : 'Retry'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            jaBundledPacks.length > 0
-                              ? handleInstallJapaneseBundle('starter')
-                              : handleDownloadOrUpdateJa('starter')
-                          }
-                          className="underline text-rose-800 dark:text-rose-200"
-                        >
-                          Use Offline Starter
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="space-y-2">
-                  {activeProgress ? (
-                    <button
-                      type="button"
-                      onClick={handleCancelJapaneseDownload}
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] hover:bg-[var(--border)] text-xs font-bold text-[var(--text)] inline-flex items-center justify-center gap-1.5 transition"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Cancel</span>
-                    </button>
-                  ) : isConfirmingRemove ? (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleRemoveJapanesePack}
-                        disabled={isRemoving}
-                        className="flex-1 min-h-[40px] px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition"
-                      >
-                        Confirm Remove
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmRemoveLang(null)}
-                        className="min-h-[40px] px-3 py-2 rounded-xl border border-[var(--border)] text-xs font-semibold text-[var(--text-secondary)]"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : !jaHasAnyData ? (
-                    jaBundledPacks.length > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => handleInstallJapaneseBundle('auto')}
-                        disabled={anyJaBusy}
-                        data-testid="install-all-included-ja"
-                        className="w-full min-h-[40px] px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-[0.99] tabular-nums"
-                      >
-                        <DownloadCloud className="w-4 h-4 shrink-0" />
-                        <span>Install All Included Packs ({jaBundledPacks.length})</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadOrUpdateJa('cloud-strict')}
-                        disabled={anyJaBusy}
-                        className="w-full min-h-[40px] px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition active:scale-[0.99]"
-                      >
-                        <DownloadCloud className="w-4 h-4" />
-                        <span>Download Pack</span>
-                      </button>
-                    )
-                  ) : (
-                    <>
-                      <div className="flex items-center gap-2">
-                        {jaUpdateAvailable ? (
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadOrUpdateJa('cloud-strict')}
-                            className="flex-1 min-h-[40px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            <span>Update Pack</span>
-                          </button>
-                        ) : isActive ? (
-                          <div className="flex-1 min-h-[40px] px-3.5 py-2 rounded-xl bg-[var(--accent-subtle)] text-[var(--accent-text)] border border-indigo-500/30 text-xs font-bold inline-flex items-center justify-center gap-1.5">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Active</span>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleSwitchLanguage('ja')}
-                            className="flex-1 min-h-[40px] px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition"
-                          >
-                            <ArrowLeftRight className="w-3.5 h-3.5" />
-                            <span>Use this language</span>
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => setConfirmRemoveLang('ja')}
-                          disabled={isRemoving}
-                          aria-label="Remove Japanese pack"
-                          title="Remove Japanese pack (keeps flashcards & history)"
-                          className="min-h-[40px] px-3 py-2 rounded-xl border border-[var(--border)] text-xs font-semibold text-[var(--text-secondary)] hover:text-rose-600 hover:border-rose-300 dark:hover:border-rose-800 inline-flex items-center justify-center gap-1 transition"
-                        >
-                          {isRemoving ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <>
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Remove</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-
-                      {uninstalledSubCount > 0 && jaBundledPacks.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => handleInstallJapaneseBundle('auto')}
-                          disabled={anyJaBusy}
-                          data-testid="install-all-included-ja"
-                          className="w-full min-h-[36px] px-3 py-1.5 rounded-xl border border-indigo-300 dark:border-indigo-700/70 bg-[var(--accent-subtle)] hover:bg-indigo-100 dark:hover:bg-indigo-950/50 text-[var(--accent-text)] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition tabular-nums"
-                        >
-                          <DownloadCloud className="w-3.5 h-3.5 shrink-0" />
-                          <span>
-                            {jaIsPartial
-                              ? `Finish Installing Packs (${uninstalledSubCount} left)`
-                              : `Install All Included Packs (${jaBundledPacks.length})`}
-                          </span>
-                        </button>
-                      )}
-                    </>
-                  )}
-
-                  {developerMode && (
-                    <div className="pt-2 border-t border-[var(--border)]/70">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedDevLang((prev) => ({ ...prev, ja: !prev.ja }))
-                        }
-                        className="w-full py-1.5 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text)] flex items-center justify-between"
-                      >
-                        <span>Advanced / Sub-packs &amp; Sources</span>
-                        {devOpen ? (
-                          <ChevronUp className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-
-                      {devOpen && (
-                        <div className="mt-2 p-3 rounded-xl bg-[var(--surface-muted)]/70 border border-[var(--border)] space-y-2.5 text-[11px] max-h-[320px] overflow-y-auto">
-                          <div className="space-y-1 text-[var(--text-secondary)]">
-                            <div>
-                              <span className="font-semibold text-[var(--text)]">
-                                Tokenizer engine:
-                              </span>{' '}
-                              {pack.packTokenizerLabel || 'Kuromoji IPADIC'}
-                            </div>
-                            <div>
-                              <span className="font-semibold text-[var(--text)]">
-                                Dictionary source:
-                              </span>{' '}
-                              {pack.packSourceLabel || 'Bundled'}
-                            </div>
-                            <div className="tabular-nums">
-                              <span className="font-semibold text-[var(--text)]">
-                                Entry count:
-                              </span>{' '}
-                              {(devEntryCounts['ja'] ?? jaInstalled?.entryCount ?? 0).toLocaleString()}{' '}
-                              indexed
-                            </div>
-                          </div>
-
-                          <div className="space-y-1.5">
-                            <div className="font-semibold text-[var(--text)]">Installed datasets:</div>
-                            {jaImports.length === 0 ? (
-                              <div className="text-[10px] text-[var(--text-muted)]">
-                                No datasets imported yet.
-                              </div>
-                            ) : (
-                              jaImports.map((imp) => (
-                                <div
-                                  key={imp.importId}
-                                  className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]"
-                                >
-                                  <span className="truncate">
-                                    {imp.fileName} ({imp.kind})
-                                  </span>
-                                  <span className="font-mono shrink-0">
-                                    {imp.entryCount.toLocaleString()}
-                                  </span>
-                                </div>
-                              ))
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap gap-1.5 pt-1">
-                            <label className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--border)] text-[var(--text)] font-semibold inline-flex items-center gap-1 cursor-pointer">
-                              <Upload className="w-3 h-3" />
-                              <span>Import Dictionary</span>
-                              <input
-                                type="file"
-                                accept=".json,.json.gz,.gz,.csv,.tsv,.zip,.txt"
-                                onChange={(e) => handleCustomImport('ja', 'dictionary', e)}
-                                className="hidden"
-                              />
-                            </label>
-                            <label className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--border)] text-[var(--text)] font-semibold inline-flex items-center gap-1 cursor-pointer">
-                              <Upload className="w-3 h-3" />
-                              <span>Import Freq</span>
-                              <input
-                                type="file"
-                                accept=".json,.json.gz,.gz,.csv,.tsv,.zip,.txt"
-                                onChange={(e) => handleCustomImport('ja', 'frequency', e)}
-                                className="hidden"
-                              />
-                            </label>
-                            <button
-                              type="button"
-                              onClick={() => handleClearCache('ja')}
-                              className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--border)] text-[var(--text-secondary)] font-semibold"
-                            >
-                              Clear Cache
-                            </button>
-                          </div>
-
-                          {devStatusMsg['ja'] && (
-                            <div className="text-[10px] text-indigo-600 dark:text-indigo-400 font-medium">
-                              {devStatusMsg['ja']}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* 2. Hosted Catalog Language Cards */}
+          {/* Hosted Catalog Language Cards (including Japanese) */}
           {hostedLanguages.map((lang) => {
             const st = hostedStatusByCode[lang.code];
             const isInstalled = Boolean(st?.hasQualifiedDictionary);
             const hasHostedInstalled = Boolean(st?.isInstalled) || (st?.hostedImports.length || 0) > 0;
+            const hasManualOwnImports = Boolean(
+              st?.hasManualQualifiedDictionary && !hasHostedInstalled
+            );
             const updateAvailable = Boolean(st?.updateAvailable);
             const isActive = activeLanguageId === lang.code;
             const isChecked = selectedHostedCodes.has(lang.code);
@@ -1664,6 +963,17 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
                 : lang.defaultDownloadBytes;
             const formattedSize =
               sizeBytesToDisplay > 0 ? formatPackBytes(sizeBytesToDisplay) : '—';
+            const jaEstimatedStorageBytes =
+              lang.code === 'ja' && lang.defaultDownloadBytes > 0
+                ? lang.defaultDownloadBytes * 10
+                : 0;
+            const showJaLowStorageWarning =
+              lang.code === 'ja' &&
+              !isInstalled &&
+              !hasHostedInstalled &&
+              jaEstimatedStorageBytes > 0 &&
+              Boolean(storageEstimate) &&
+              (storageEstimate?.free ?? 0) < jaEstimatedStorageBytes;
 
             return (
               <div
@@ -1707,7 +1017,7 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
                   </div>
 
                   {/* Clean Metadata Row */}
-                  <div className="flex items-center gap-1.5 text-xs tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs tabular-nums">
                     <span
                       className={`inline-flex items-center gap-1 font-semibold ${
                         langProgress || isQueued
@@ -1729,6 +1039,8 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
                           ? 'Queued'
                           : updateAvailable
                           ? 'Update available'
+                          : hasManualOwnImports
+                          ? 'Installed (your own imports)'
                           : isInstalled
                           ? 'Installed'
                           : hasHostedInstalled
@@ -1740,7 +1052,34 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
                       ·
                     </span>
                     <span className="text-[var(--text-muted)]">{formattedSize}</span>
+                    {lang.code === 'ja' && jaEstimatedStorageBytes > 0 && !hasHostedInstalled && !hasManualOwnImports && (
+                      <>
+                        <span aria-hidden="true" className="text-[var(--text-muted)]">
+                          ·
+                        </span>
+                        <span
+                          className="text-[var(--text-muted)]"
+                          data-testid="ja-storage-estimate"
+                        >
+                          ~{formatPackBytes(jaEstimatedStorageBytes)} storage
+                        </span>
+                      </>
+                    )}
                   </div>
+
+                  {showJaLowStorageWarning && storageEstimate && (
+                    <div
+                      role="alert"
+                      data-testid="ja-low-storage-warning"
+                      className="p-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 flex items-start gap-1.5 text-[11px] text-amber-800 dark:text-amber-300 font-medium"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        Low storage: ~{formatPackBytes(storageEstimate.free)} free, needs ~
+                        {formatPackBytes(jaEstimatedStorageBytes)} extracted.
+                      </span>
+                    </div>
+                  )}
 
                   {/* Honest Overall & Per-File Progress (0% until real bytes arrive) */}
                   {langProgress && (
@@ -1922,21 +1261,43 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
                           {menuOpen && (
                             <div
                               onClick={(e) => e.stopPropagation()}
-                              className="absolute right-0 bottom-full mb-1.5 z-20 min-w-[140px] rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-lg py-1"
+                              className="absolute right-0 bottom-full mb-1.5 z-20 min-w-[230px] rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-lg py-1"
                             >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuCode(null);
-                                  setIncludeManualOnRemove(false);
-                                  setConfirmRemoveHostedCode(lang.code);
-                                }}
-                                data-testid={`remove-hosted-${lang.code}`}
-                                className="w-full px-3 py-2 text-left text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center gap-2"
-                              >
-                                <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                                <span>Remove</span>
-                              </button>
+                              {st?.commonVariantFile &&
+                                !st.hasCommonDictionary &&
+                                !st.commonVariantFile.installByDefault && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMenuCode(null);
+                                      handleInstallCommonDictionary(lang);
+                                    }}
+                                    data-testid={`common-dict-${lang.code}`}
+                                    className="w-full px-3 py-2 text-left text-xs font-semibold text-[var(--text)] hover:bg-[var(--surface-muted)] flex items-center justify-between gap-2"
+                                  >
+                                    <span>Use the smaller common-words dictionary</span>
+                                    <span className="text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
+                                      {formatPackBytes(st.commonVariantFile.sizeBytes)}
+                                    </span>
+                                  </button>
+                                )}
+                              {(hasHostedInstalled || (st?.manualImports.length || 0) > 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuCode(null);
+                                    setIncludeManualOnRemove(
+                                      !hasHostedInstalled && (st?.manualImports.length || 0) > 0
+                                    );
+                                    setConfirmRemoveHostedCode(lang.code);
+                                  }}
+                                  data-testid={`remove-hosted-${lang.code}`}
+                                  className="w-full px-3 py-2 text-left text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center gap-2"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Remove</span>
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>
@@ -2088,6 +1449,16 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
                                         ? `${receivedBytes.toLocaleString()} / ${f.sizeBytes.toLocaleString()}`
                                         : `0 / ${f.sizeBytes.toLocaleString()}`}
                                     </span>
+                                    {(diag?.rowsImported !== undefined || installedImp) && (
+                                      <span>
+                                        rows:{' '}
+                                        {(
+                                          diag?.rowsImported ??
+                                          installedImp?.entryCount ??
+                                          0
+                                        ).toLocaleString()}
+                                      </span>
+                                    )}
                                     {diag?.executionThread && (
                                       <span>thread: {diag.executionThread}</span>
                                     )}
@@ -2108,6 +1479,45 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
                               );
                             })}
                           </div>
+
+                          {hasManualOwnImports && (
+                            <div className="p-2.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/25 space-y-2 text-[11px]">
+                              {confirmReplaceManualCode === lang.code ? (
+                                <>
+                                  <div className="font-semibold text-[var(--text)] leading-snug">
+                                    Remove your manually imported dictionary and install the hosted version?
+                                  </div>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmReplaceManualWithHosted(lang)}
+                                      disabled={replacingManualCode === lang.code}
+                                      data-testid={`confirm-replace-manual-${lang.code}`}
+                                      className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-[10px] font-bold"
+                                    >
+                                      {replacingManualCode === lang.code ? 'Removing...' : 'Confirm Replace'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmReplaceManualCode(null)}
+                                      className="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[10px] font-semibold text-[var(--text-secondary)]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmReplaceManualCode(lang.code)}
+                                  data-testid={`replace-manual-${lang.code}`}
+                                  className="w-full py-1.5 px-2.5 rounded-lg border border-amber-500/60 bg-[var(--surface)] hover:bg-amber-100/60 dark:hover:bg-amber-950/50 text-amber-800 dark:text-amber-200 font-bold text-[10px] text-center transition"
+                                >
+                                  Replace with the hosted version
+                                </button>
+                              )}
+                            </div>
+                          )}
 
                           <div className="flex flex-wrap gap-1.5 pt-1">
                             <label className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--border)] text-[var(--text)] font-semibold inline-flex items-center gap-1 cursor-pointer">
@@ -2258,12 +1668,14 @@ export const LanguagePackManagerGrid: React.FC<LanguagePackManagerGridProps> = (
             </div>
           )}
 
-          <DeveloperPackRegistryPanel
-            packs={bundledPacks}
-            removedDefaultIds={removedDefaultIds}
-            installedBundlesMap={installedBundlesMap}
-            onRegistryChanged={() => loadPackStates(false)}
-          />
+          {(bundledPacks.length > 0 || removedDefaultIds.length > 0) && (
+            <DeveloperPackRegistryPanel
+              packs={bundledPacks}
+              removedDefaultIds={removedDefaultIds}
+              installedBundlesMap={installedBundlesMap}
+              onRegistryChanged={() => loadPackStates(false)}
+            />
+          )}
         </div>
       )}
     </div>

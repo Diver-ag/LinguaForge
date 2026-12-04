@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { db } from '../../db/db';
+import JSZip from 'jszip';
 import {
   DEFAULT_HOSTED_MANIFEST_URL,
   FRIENDLY_SERVER_ERROR,
+  LARGE_DICT_NO_PROGRESS_TIMEOUT_MS,
+  LARGE_DICT_TOTAL_TIMEOUT_MS,
   checkAllHostedManifestFiles,
   computeHostedLanguageStatus,
   computeSha256Hex,
@@ -15,10 +18,13 @@ import {
   getCachedHostedManifest,
   getHostedCreditsCache,
   getHostedFileDiagnostics,
+  getHostedFileTimeoutDefaults,
   getHostedManifestUrl,
+  installCommonHostedDictionary,
   installCompleteHostedDictionary,
   parseHostedCatalogManifest,
   removeHostedLanguagePack,
+  removeManualDictionaryImports,
   resetHostedFileDiagnosticsForTest,
   resolveHostedFileUrl,
   testHostedLanguageFiles,
@@ -30,7 +36,7 @@ import {
   importCustomLanguageJsonOrCsv,
   resetImportWorkerStatusForTest,
 } from '../packManager';
-import { saveDeveloperSettings } from '../studySettings';
+import { getDeveloperSettings, saveDeveloperSettings } from '../studySettings';
 import { getLanguagePack } from '../../packs/registry';
 
 function sha256Of(bytes: Uint8Array): string {
@@ -192,9 +198,14 @@ async function runTests() {
     'https://other.example.com/a.csv'
   );
 
-  // Default URL check (@v4.0) + DeveloperSettings custom URL check
-  assert.equal(DEFAULT_HOSTED_MANIFEST_URL.includes('@v4.0/'), true);
+  // Default URL check (@v5.0) + @v4.0 legacy auto-migration + DeveloperSettings custom URL check
+  assert.equal(DEFAULT_HOSTED_MANIFEST_URL.includes('@v5.0/'), true);
   assert.equal(await getHostedManifestUrl(), DEFAULT_HOSTED_MANIFEST_URL);
+  await saveDeveloperSettings({
+    hostedManifestUrl: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.0/manifest.json',
+  });
+  const migratedDev = await getDeveloperSettings();
+  assert.equal(migratedDev.hostedManifestUrl, DEFAULT_HOSTED_MANIFEST_URL);
   await saveDeveloperSettings({ hostedManifestUrl: manifestUrl });
   assert.equal(await getHostedManifestUrl(), manifestUrl);
 
@@ -768,6 +779,307 @@ async function runTests() {
     assert.equal(koDiag.computedSha256, sha256Of(koDictCsv));
     assert.equal(typeof koDiag.phaseSeconds.downloading, 'number');
     assert.equal(typeof koDiag.phaseSeconds.checking, 'number');
+
+    // -----------------------------------------------------------------------
+    // 14. Japanese in Hosted Catalog: jmdict-simplified-zip, kanji-levels,
+    //     common-words switch, manual import replacement, 60s/10m timeouts, rowsImported
+    // -----------------------------------------------------------------------
+    resetHostedFileDiagnosticsForTest();
+    const jaFullJsonZip = new JSZip();
+    jaFullJsonZip.file(
+      'jmdict-eng-3.6.1.json',
+      JSON.stringify({
+        words: [
+          {
+            id: '101',
+            kanji: [{ text: '猫', common: true, tags: ['ichi1'] }],
+            kana: [{ text: 'ねこ', common: true, tags: ['ichi1'] }],
+            sense: [
+              {
+                partOfSpeech: ['n'],
+                gloss: [
+                  { lang: 'eng', text: 'cat' },
+                  { lang: 'ger', text: 'Katze' },
+                ],
+              },
+              {
+                partOfSpeech: ['n'],
+                gloss: [{ lang: 'eng', text: 'shamisen' }],
+              },
+            ],
+          },
+          {
+            id: '102',
+            kanji: [{ text: '食べる', common: true, tags: ['ichi1'] }],
+            kana: [{ text: 'たべる', common: true, tags: ['ichi1'] }],
+            sense: [
+              {
+                partOfSpeech: ['v1', 'vt'],
+                gloss: [{ lang: 'eng', text: 'to eat' }],
+              },
+            ],
+          },
+          {
+            id: '103',
+            kanji: [{ text: '刹那', common: false, tags: [] }],
+            kana: [{ text: 'せつな', common: false, tags: [] }],
+            sense: [
+              {
+                partOfSpeech: ['n'],
+                gloss: [{ lang: 'eng', text: 'moment; instant' }],
+              },
+            ],
+          },
+        ],
+      })
+    );
+    const jaFullZipBytes = await jaFullJsonZip.generateAsync({ type: 'uint8array' });
+
+    const jaCommonJsonZip = new JSZip();
+    jaCommonJsonZip.file(
+      'jmdict-eng-common-3.6.1.json',
+      JSON.stringify({
+        words: [
+          {
+            id: '101',
+            kanji: [{ text: '猫', common: true, tags: ['ichi1'] }],
+            kana: [{ text: 'ねこ', common: true, tags: ['ichi1'] }],
+            sense: [
+              {
+                partOfSpeech: ['n'],
+                gloss: [{ lang: 'eng', text: 'cat' }],
+              },
+            ],
+          },
+        ],
+      })
+    );
+    const jaCommonZipBytes = await jaCommonJsonZip.generateAsync({ type: 'uint8array' });
+
+    const jaKanjiCsv = encoder.encode(
+      'kanji,extra_strokes,level\n猫,11,N3\n食,9,N5\n学,8,N5\n'
+    );
+    const jaFreqCsv = encoder.encode('word,rank\n食べる,35\n猫,210\n');
+    const jaCreditsTxt = encoder.encode('JMdict (EDRDG) CC-BY-SA 4.0 + JLPT kanji levels\n');
+
+    const jaFullUrl = 'https://cdn.example.com/catalog/v5.0/packs/ja/jmdict-eng-full.json.zip';
+    const jaCommonUrl = 'https://cdn.example.com/catalog/v5.0/packs/ja/jmdict-eng-common.json.zip';
+    const jaKanjiUrl = 'https://cdn.example.com/catalog/v5.0/packs/ja/kanji-levels.csv';
+    const jaFreqUrl = 'https://cdn.example.com/catalog/v5.0/packs/ja/ja-freq.csv';
+    const jaCreditsUrl = 'https://cdn.example.com/catalog/v5.0/packs/ja/CREDITS.txt';
+
+    fileMap[jaFullUrl] = jaFullZipBytes;
+    fileMap[jaCommonUrl] = jaCommonZipBytes;
+    fileMap[jaKanjiUrl] = jaKanjiCsv;
+    fileMap[jaFreqUrl] = jaFreqCsv;
+    fileMap[jaCreditsUrl] = jaCreditsTxt;
+
+    const jaManifestPayload: HostedCatalogManifest = {
+      schema: 1,
+      version: '5.0.0',
+      languages: [
+        {
+          code: 'ja',
+          name: 'Japanese',
+          nativeName: '日本語',
+          badge: '🇯🇵',
+          levelSystem: 'JLPT',
+          license: 'CC BY-SA 4.0',
+          sources: 'JMdict + EDRDG',
+          defaultDownloadBytes:
+            jaFullZipBytes.byteLength +
+            jaKanjiCsv.byteLength +
+            jaFreqCsv.byteLength +
+            jaCreditsTxt.byteLength,
+          files: [
+            {
+              id: 'ja-dict-full',
+              kind: 'dictionary',
+              format: 'jmdict-simplified-zip',
+              variant: 'full',
+              label: 'JMdict Full Dictionary',
+              url: jaFullUrl,
+              sizeBytes: jaFullZipBytes.byteLength,
+              sha256: sha256Of(jaFullZipBytes),
+              installByDefault: true,
+              replaces: 'ja-dict-common',
+            },
+            {
+              id: 'ja-dict-common',
+              kind: 'dictionary',
+              format: 'jmdict-simplified-zip',
+              variant: 'common',
+              label: 'JMdict Common-Words Dictionary',
+              url: jaCommonUrl,
+              sizeBytes: jaCommonZipBytes.byteLength,
+              sha256: sha256Of(jaCommonZipBytes),
+              installByDefault: false,
+              replaces: 'ja-dict-full',
+            },
+            {
+              id: 'ja-kanji-levels',
+              kind: 'kanji-levels',
+              label: 'Japanese Kanji JLPT Levels',
+              url: jaKanjiUrl,
+              sizeBytes: jaKanjiCsv.byteLength,
+              sha256: sha256Of(jaKanjiCsv),
+              installByDefault: true,
+            },
+            {
+              id: 'ja-freq',
+              kind: 'frequency',
+              label: 'Japanese Frequency',
+              url: jaFreqUrl,
+              sizeBytes: jaFreqCsv.byteLength,
+              sha256: sha256Of(jaFreqCsv),
+              installByDefault: true,
+            },
+            {
+              id: 'ja-credits',
+              kind: 'credits',
+              label: 'Japanese Credits',
+              url: jaCreditsUrl,
+              sizeBytes: jaCreditsTxt.byteLength,
+              sha256: sha256Of(jaCreditsTxt),
+              installByDefault: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    const parsedJaManifest = parseHostedCatalogManifest(jaManifestPayload);
+    assert.ok(parsedJaManifest);
+    const jaLang = parsedJaManifest.languages[0];
+    assert.equal(jaLang.files[0].format, 'jmdict-simplified-zip');
+    assert.equal(jaLang.files[2].kind, 'kanji-levels');
+
+    // 14a. Timeout defaults: JA dictionary gets 60s no-progress and 10 minute total limit; others keep 30s/120s/60s
+    const jaDictTimeouts = getHostedFileTimeoutDefaults('ja', jaLang.files[0]);
+    assert.equal(jaDictTimeouts.networkNoProgressTimeoutMs, LARGE_DICT_NO_PROGRESS_TIMEOUT_MS);
+    assert.equal(jaDictTimeouts.networkTotalTimeoutMs, LARGE_DICT_TOTAL_TIMEOUT_MS);
+    assert.equal(jaDictTimeouts.importNoProgressTimeoutMs, LARGE_DICT_NO_PROGRESS_TIMEOUT_MS);
+    const jaKanjiTimeouts = getHostedFileTimeoutDefaults('ja', jaLang.files[2]);
+    assert.equal(jaKanjiTimeouts.networkNoProgressTimeoutMs, 30_000);
+    assert.equal(jaKanjiTimeouts.networkTotalTimeoutMs, 120_000);
+    const esDictTimeouts = getHostedFileTimeoutDefaults('es', esLang.files[0]);
+    assert.equal(esDictTimeouts.networkNoProgressTimeoutMs, 30_000);
+    assert.equal(esDictTimeouts.networkTotalTimeoutMs, 120_000);
+
+    // 14b. Download JA hosted files & verify dictionary multi-sense, kanji-levels, frequency, credits, rowsImported
+    const jaStages: string[] = [];
+    const jaInstallRes = await downloadHostedLanguageFiles(jaLang, parsedJaManifest, manifestUrl, {
+      onProgress: (p) => jaStages.push(p.stage),
+    });
+    assert.equal(jaInstallRes.failedFiles.length, 0);
+    assert.equal(jaInstallRes.installedFiles.length, 4);
+
+    const jaPack = getLanguagePack('ja');
+    const nekoEntry = await jaPack.lookup('猫');
+    assert.ok(nekoEntry);
+    assert.equal(nekoEntry.isSampleFallback, false);
+    assert.equal(nekoEntry.meanings.includes('cat'), true);
+    assert.equal(nekoEntry.meanings.includes('shamisen'), true);
+    assert.equal(nekoEntry.meanings.includes('Katze'), false);
+    assert.equal(nekoEntry.frequencyRank, 210);
+
+    const setsunaEntry = await jaPack.lookup('刹那');
+    assert.ok(setsunaEntry && setsunaEntry.meanings.includes('moment; instant'));
+
+    const shokuKanji = await db.kanjiEntries.get('食');
+    assert.ok(shokuKanji);
+    assert.equal(shokuKanji.jlptLevel, 'N5');
+    const nekoKanji = await db.kanjiEntries.get('猫');
+    assert.ok(nekoKanji && nekoKanji.jlptLevel === 'N3');
+
+    const jaCredits = await getHostedCreditsCache();
+    assert.ok(jaCredits.ja && jaCredits.ja.text.includes('JMdict (EDRDG)'));
+
+    const jaDiags = getHostedFileDiagnostics();
+    assert.equal(jaDiags['ja:ja-dict-full']?.rowsImported, 3);
+    assert.equal(jaDiags['ja:ja-kanji-levels']?.rowsImported, 3);
+    assert.equal(jaDiags['ja:ja-freq']?.rowsImported, 2);
+    assert.equal(jaDiags['ja:ja-credits']?.rowsImported, 0);
+
+    const jaStatusAfterFull = await computeHostedLanguageStatus(jaLang);
+    assert.equal(jaStatusAfterFull.hasFullDictionary, true);
+    assert.equal(jaStatusAfterFull.hasCommonDictionary, false);
+    assert.equal(jaStatusAfterFull.updateAvailable, false);
+    assert.ok(jaStatusAfterFull.commonVariantFile);
+
+    // 14c. Switch to the smaller common-words dictionary cleanly
+    const commonSwitchRes = await installCommonHostedDictionary(
+      jaLang,
+      parsedJaManifest,
+      manifestUrl
+    );
+    assert.equal(commonSwitchRes.failedFiles.length, 0);
+    assert.equal(commonSwitchRes.replacedImportIds.length, 1);
+    assert.ok(await jaPack.lookup('猫'));
+    assert.equal(await jaPack.lookup('刹那'), null);
+
+    const jaStatusAfterCommon = await computeHostedLanguageStatus(jaLang);
+    assert.equal(jaStatusAfterCommon.hasCommonDictionary, true);
+    assert.equal(jaStatusAfterCommon.hasFullDictionary, false);
+    assert.equal(jaStatusAfterCommon.updateAvailable, false);
+
+    // Clean up hosted JA before testing manual import detection
+    await removeHostedLanguagePack('ja', { includeManual: true });
+    assert.equal(await db.jmdictEntries.where('languageCode').equals('ja').count(), 0);
+
+    // 14d. Existing manual Japanese import >= 10,000 entries -> hasManualQualifiedDictionary
+    //      & removeManualDictionaryImports preserves frequency/study data cleanly
+    await db.imports.put({
+      importId: 'imp-manual-ja-big',
+      languageCode: 'ja',
+      kind: 'dictionary',
+      fileName: 'my-jmdict.json',
+      fileSize: 5_000_000,
+      fingerprint: 'manual-ja-big',
+      date: Date.now(),
+      entryCount: 15_000,
+    });
+    await db.jmdictEntries.put({
+      id: 'manual-ja-1',
+      languageCode: 'ja',
+      primaryWord: '犬',
+      primaryReading: 'いぬ',
+      priorityScore: 1,
+      importIds: ['imp-manual-ja-big'],
+      kinds: ['dictionary'],
+      kanji: [{ text: '犬' }],
+      kana: [{ text: 'いぬ' }],
+      forms: ['犬', 'いぬ'],
+      senses: [{ partsOfSpeech: ['n'], glosses: ['dog'] }],
+      priorityTags: [],
+      frequencyBand: 'common',
+      frequencyRank: 150,
+    });
+    await db.imports.put({
+      importId: 'imp-manual-ja-freq',
+      languageCode: 'ja',
+      kind: 'frequency',
+      fileName: 'my-freq.csv',
+      fileSize: 1000,
+      fingerprint: 'manual-ja-freq',
+      date: Date.now(),
+      entryCount: 100,
+    });
+
+    const manualJaStatus = await computeHostedLanguageStatus(jaLang);
+    assert.equal(manualJaStatus.hasQualifiedDictionary, true);
+    assert.equal(manualJaStatus.hasManualQualifiedDictionary, true);
+    assert.equal(manualJaStatus.isInstalled, false);
+    assert.equal(manualJaStatus.hostedImports.length, 0);
+
+    const removedManualCount = await removeManualDictionaryImports('ja');
+    assert.equal(removedManualCount, 1);
+    assert.equal(await db.jmdictEntries.where('languageCode').equals('ja').count(), 0);
+    const remainingJaImports = await db.imports.where('languageCode').equals('ja').toArray();
+    assert.equal(remainingJaImports.length, 1);
+    assert.equal(remainingJaImports[0].kind, 'frequency');
+
+    await removeHostedLanguagePack('ja', { includeManual: true });
   } finally {
     globalThis.fetch = originalFetch;
   }

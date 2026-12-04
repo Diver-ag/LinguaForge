@@ -221,6 +221,9 @@ async function runTests() {
   });
   assert.equal(globDiscovered.length, 3);
 
+  assert.equal(DEFAULT_BUNDLED_PACKS.length, 0);
+  assert.equal(getAutoDiscoveredBasePacks().length, 0);
+
   const mergedBase = getAutoDiscoveredBasePacks(DEFAULT_BUNDLED_PACKS, {
     '/public/packs/ja-kanji-levels.csv': '/packs/ja-kanji-levels.csv',
     '/public/packs/ko-common-vocab.csv': '/packs/ko-common-vocab.csv',
@@ -485,7 +488,32 @@ async function runTests() {
     assert.equal(missingCheck.httpStatus, 404);
     assert.equal(missingCheck.problem.includes('/packs/does-not-exist.csv'), true);
 
-    // 4b. Test Sequential Install All for Japanese & Lookup Integration
+    // 4b. Test Sequential Install All for custom Japanese bundle & Lookup Integration
+    const jaCoreCustom = await addCustomBundledPackByUrl({
+      languageId: 'ja',
+      category: 'core-dict',
+      title: 'Japanese Core Test Dictionary',
+      url: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/ja.json.gz',
+    });
+    const jaKanjiCustom = await addCustomBundledPackByUrl({
+      languageId: 'ja',
+      category: 'kanji-levels',
+      title: 'Kanji & JLPT Levels Starter',
+      url: '/packs/ja-kanji-levels.csv',
+    });
+    const jaExamplesCustom = await addCustomBundledPackByUrl({
+      languageId: 'ja',
+      category: 'examples',
+      title: 'Japanese Example Sentences',
+      url: '/packs/ja-examples.csv',
+    });
+    const jaFreqCustom = await addCustomBundledPackByUrl({
+      languageId: 'ja',
+      category: 'frequency',
+      title: 'Japanese Frequency Ranks',
+      url: '/packs/ja-frequency.csv',
+    });
+
     const progressStages: string[] = [];
     const jaRes = await installAllIncludedPacksForLanguage('ja', {
       mode: 'auto',
@@ -504,10 +532,10 @@ async function runTests() {
       true
     );
     assert.deepEqual(jaRes.packIds, [
-      'default-ja-core-dict',
-      'default-ja-kanji-levels',
-      'default-ja-examples',
-      'default-ja-frequency',
+      jaCoreCustom.id,
+      jaKanjiCustom.id,
+      jaExamplesCustom.id,
+      jaFreqCustom.id,
     ]);
 
     const kanjiCount = await db.kanjiEntries.count();
@@ -552,7 +580,6 @@ async function runTests() {
     await removeBundledPackFromRegistry(extraCommonPack.id, { clearDbEntries: true });
 
     // Deduplication Test 2: common-dict IS NOT skipped if core-dict only installed offline starter!
-    await removeBundledPackFromRegistry('default-ja-core-dict', { clearDbEntries: true }).catch(() => {});
     await restoreDefaultBundledPacks();
     await db.settings.delete(INSTALLED_BUNDLED_PACKS_KEY);
     await db.jmdictEntries.clear();
@@ -734,16 +761,13 @@ async function runTests() {
       .count();
     assert.equal(shinkansenAfterClear, 0);
 
-    await removeBundledPackFromRegistry('default-ja-frequency', { clearDbEntries: true });
+    await removeBundledPackFromRegistry(addedUrlPack.id, { clearDbEntries: true });
     const jaIncludedAfterRemoval = await getIncludedPacksForLanguage('ja', {
       skipRemoteManifest: true,
     });
-    assert.equal(
-      jaIncludedAfterRemoval.some((p) => p.id === 'default-ja-frequency'),
-      false
-    );
+    assert.equal(jaIncludedAfterRemoval.length, 0);
     const installedBundleStatus = await getInstalledBundledPacksMap();
-    assert.equal(installedBundleStatus['default-ja-frequency'], undefined);
+    assert.equal(installedBundleStatus[addedFilePack.id], undefined);
 
     const customTsvPack = await addCustomBundledPackFromFile({
       languageId: 'ja',
@@ -763,7 +787,6 @@ async function runTests() {
     await restoreFromBackup(backupJson);
 
     const restoredCustomizations = await getBundledPacksCustomizations();
-    assert.equal(restoredCustomizations.removedIds.includes('default-ja-frequency'), true);
     assert.equal(
       restoredCustomizations.customPacks.some((p) => p.id === customTsvPack.id),
       true
@@ -774,10 +797,7 @@ async function runTests() {
     await restoreDefaultBundledPacks();
     const effectiveAfterRestore = await getEffectiveBundledPacks({ skipRemoteManifest: true });
     assert.equal(effectiveAfterRestore.removedDefaultIds.length, 0);
-    assert.equal(
-      effectiveAfterRestore.packs.some((p) => p.id === 'default-ja-frequency'),
-      true
-    );
+    assert.equal(effectiveAfterRestore.packs.length, 0);
     assert.equal(
       effectiveAfterRestore.packs.some((p) => p.origin === 'custom'),
       false

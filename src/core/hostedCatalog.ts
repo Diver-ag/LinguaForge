@@ -27,6 +27,8 @@ export { DEFAULT_HOSTED_MANIFEST_URL };
 export const NETWORK_NO_PROGRESS_TIMEOUT_MS = 30_000;
 export const NETWORK_TOTAL_TIMEOUT_MS = 120_000;
 export const PHASE_NO_PROGRESS_TIMEOUT_MS = 60_000;
+export const LARGE_DICT_NO_PROGRESS_TIMEOUT_MS = 60_000;
+export const LARGE_DICT_TOTAL_TIMEOUT_MS = 600_000;
 
 export const FRIENDLY_SERVER_ERROR =
   "Couldn't reach the download server. Check your connection and retry.";
@@ -35,12 +37,18 @@ export const HOSTED_MANIFEST_CACHE_KEY = 'hostedCatalogManifestCache';
 export const HOSTED_CREDITS_CACHE_KEY = 'hostedCreditsCache';
 const LOCAL_STORAGE_MANIFEST_KEY = 'linguaforge:hostedCatalogManifestCache';
 
-export type HostedFileKind = 'dictionary' | 'frequency' | 'forms' | 'credits';
+export type HostedFileKind =
+  | 'dictionary'
+  | 'frequency'
+  | 'forms'
+  | 'kanji-levels'
+  | 'credits';
 
 export interface HostedCatalogFile {
   id: string;
   kind: HostedFileKind;
   variant?: string;
+  format?: string;
   label?: string;
   url: string;
   sizeBytes: number;
@@ -140,9 +148,12 @@ export interface HostedLanguageDeviceStatus {
   isInstalled: boolean;
   hasDictionary: boolean;
   hasQualifiedDictionary: boolean;
+  hasManualQualifiedDictionary: boolean;
   dictionaryEntryCount: number;
   hasFullDictionary: boolean;
   fullVariantFile?: HostedCatalogFile;
+  commonVariantFile?: HostedCatalogFile;
+  hasCommonDictionary: boolean;
   fullExtraBytes: number;
   hostedImports: ImportRecord[];
   manualImports: ImportRecord[];
@@ -204,6 +215,7 @@ export interface HostedFileDiagnostic {
   computedSha256?: string;
   phaseSeconds: Partial<Record<HostedDiagnosticPhase, number>>;
   executionThread?: 'worker' | 'main-thread';
+  rowsImported?: number;
   lastError?: string;
   updatedAt: number;
 }
@@ -290,10 +302,53 @@ export function resetHostedFileDiagnosticsForTest(): void {
   notifyHostedDiagnostics();
 }
 
+export function getHostedFileTimeoutDefaults(
+  langCode: string,
+  file: HostedCatalogFile,
+  overrides?: HostedWatchdogTimeouts
+): Required<
+  Pick<
+    HostedWatchdogTimeouts,
+    | 'networkNoProgressTimeoutMs'
+    | 'networkTotalTimeoutMs'
+    | 'phaseNoProgressTimeoutMs'
+    | 'importNoProgressTimeoutMs'
+  >
+> & { workerStartupTimeoutMs?: number } {
+  const isLargeJaDict =
+    (langCode === 'ja' && file.kind === 'dictionary') ||
+    file.format === 'jmdict-simplified-zip';
+  const defaultNoProgress = isLargeJaDict
+    ? LARGE_DICT_NO_PROGRESS_TIMEOUT_MS
+    : NETWORK_NO_PROGRESS_TIMEOUT_MS;
+  const defaultTotal = isLargeJaDict
+    ? LARGE_DICT_TOTAL_TIMEOUT_MS
+    : NETWORK_TOTAL_TIMEOUT_MS;
+  const defaultPhase = isLargeJaDict
+    ? LARGE_DICT_NO_PROGRESS_TIMEOUT_MS
+    : PHASE_NO_PROGRESS_TIMEOUT_MS;
+
+  return {
+    networkNoProgressTimeoutMs:
+      overrides?.networkNoProgressTimeoutMs ?? defaultNoProgress,
+    networkTotalTimeoutMs: overrides?.networkTotalTimeoutMs ?? defaultTotal,
+    phaseNoProgressTimeoutMs:
+      overrides?.phaseNoProgressTimeoutMs ?? defaultPhase,
+    importNoProgressTimeoutMs:
+      overrides?.importNoProgressTimeoutMs ??
+      overrides?.phaseNoProgressTimeoutMs ??
+      defaultPhase,
+    workerStartupTimeoutMs: overrides?.workerStartupTimeoutMs,
+  };
+}
+
 export function describeHostedFileForError(file: HostedCatalogFile): string {
   if (file.kind === 'dictionary') {
     if (file.variant === 'common') return 'dictionary (common words)';
     if (file.variant === 'full') return 'dictionary (complete)';
+  }
+  if (file.kind === 'kanji-levels') {
+    return file.label || 'kanji levels';
   }
   if (file.label) {
     return file.label.toLowerCase().includes(file.kind)
@@ -410,6 +465,8 @@ export function parseHostedCatalogManifest(raw: unknown): HostedCatalogManifest 
           ? 'frequency'
           : rawKind === 'forms'
           ? 'forms'
+          : rawKind === 'kanji-levels'
+          ? 'kanji-levels'
           : rawKind === 'credits'
           ? 'credits'
           : 'dictionary';
@@ -419,6 +476,7 @@ export function parseHostedCatalogManifest(raw: unknown): HostedCatalogManifest 
         id,
         kind,
         variant: typeof f.variant === 'string' && f.variant.trim() ? f.variant.trim() : undefined,
+        format: typeof f.format === 'string' && f.format.trim() ? f.format.trim() : undefined,
         label: typeof f.label === 'string' && f.label.trim() ? f.label.trim() : undefined,
         url,
         sizeBytes: Number.isFinite(Number(f.sizeBytes)) ? Math.max(0, Number(f.sizeBytes)) : 0,
@@ -1041,7 +1099,11 @@ export async function syncInstalledPackRecordFromImports(
   manifestUrl?: string
 ): Promise<void> {
   const imports = await db.imports.where('languageCode').equals(languageCode).toArray();
-  const entryCount = await db.jmdictEntries.where('languageCode').equals(languageCode).count();
+  const entryCount = await db.jmdictEntries
+    .where('languageCode')
+    .equals(languageCode)
+    .filter((r) => !r.kinds?.includes('sentences'))
+    .count();
 
   if (imports.length === 0 && entryCount === 0) {
     await db.installedPacks.delete(languageCode);
@@ -1071,9 +1133,10 @@ export async function syncInstalledPackRecordFromImports(
 
 function fileInstallOrder(kind: HostedFileKind): number {
   if (kind === 'dictionary') return 1;
-  if (kind === 'forms') return 2;
-  if (kind === 'frequency') return 3;
-  return 4;
+  if (kind === 'kanji-levels') return 2;
+  if (kind === 'forms') return 3;
+  if (kind === 'frequency') return 4;
+  return 5;
 }
 
 function getHostedImportMatch(
@@ -1116,9 +1179,13 @@ export async function computeHostedLanguageStatus(
 
   const hasHostedDict = hostedImports.some((i) => i.kind === 'dictionary');
   const dictImports = imports.filter((i) => i.kind === 'dictionary');
+  const manualDictImports = manualImports.filter((i) => i.kind === 'dictionary');
   const hasAnyDict = dictImports.length > 0;
   const dictionaryEntryCount = dictImports.reduce((sum, i) => sum + (i.entryCount || 0), 0);
   const hasQualifiedDictionary = dictImports.some(
+    (i) => (i.entryCount || 0) >= MIN_DICTIONARY_ENTRIES_FOR_INSTALLED
+  );
+  const hasManualQualifiedDictionary = manualDictImports.some(
     (i) => (i.entryCount || 0) >= MIN_DICTIONARY_ENTRIES_FOR_INSTALLED
   );
   const isInstalled = hostedImports.length > 0 && hasHostedDict;
@@ -1136,6 +1203,14 @@ export async function computeHostedLanguageStatus(
         (imp) =>
           imp.hostedFileId === fullVariantFile.id ||
           (imp.kind === 'dictionary' && imp.variant === 'full')
+      )
+  );
+  const hasCommonDictionary = Boolean(
+    commonVariantFile &&
+      hostedImports.some(
+        (imp) =>
+          imp.hostedFileId === commonVariantFile.id ||
+          (imp.kind === 'dictionary' && imp.variant === 'common')
       )
   );
 
@@ -1163,12 +1238,12 @@ export async function computeHostedLanguageStatus(
           filesToUpdate.push(file);
         }
       } else if (file.installByDefault) {
-        // Default file wasn't installed yet (or was replaced by full dict?)
-        const coveredByFull =
+        // Default file wasn't installed yet (or another dictionary variant is intentionally active)
+        const coveredByAltDict =
           file.kind === 'dictionary' &&
-          file.variant === 'common' &&
-          hasFullDictionary;
-        if (!coveredByFull) {
+          ((file.variant === 'common' && hasFullDictionary) ||
+            (file.variant === 'full' && hasCommonDictionary));
+        if (!coveredByAltDict) {
           filesToUpdate.push(file);
         }
       }
@@ -1180,9 +1255,12 @@ export async function computeHostedLanguageStatus(
     isInstalled,
     hasDictionary: hasAnyDict,
     hasQualifiedDictionary,
+    hasManualQualifiedDictionary,
     dictionaryEntryCount,
     hasFullDictionary,
     fullVariantFile,
+    commonVariantFile,
+    hasCommonDictionary,
     fullExtraBytes,
     hostedImports,
     manualImports,
@@ -1306,6 +1384,7 @@ export async function downloadHostedLanguageFiles(
       computedSha256: undefined,
       phaseSeconds: {},
       executionThread: undefined,
+      rowsImported: undefined,
       lastError: undefined,
     });
 
@@ -1327,6 +1406,29 @@ export async function downloadHostedLanguageFiles(
     );
 
     const fileStartedAt = Date.now();
+    const effectiveTimeouts = getHostedFileTimeoutDefaults(
+      lang.code,
+      file,
+      options?.timeouts
+    );
+    const fileController = new AbortController();
+    let currentFilePhase: HostedDiagnosticPhase = 'downloading';
+    let fileTotalTimedOut = false;
+    const onOuterAbort = () => fileController.abort();
+    if (signal) {
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const isLargeDictFile =
+      (lang.code === 'ja' && file.kind === 'dictionary') ||
+      file.format === 'jmdict-simplified-zip';
+    const fileTotalTimer =
+      isLargeDictFile || options?.timeouts?.networkTotalTimeoutMs
+        ? setTimeout(() => {
+            fileTotalTimedOut = true;
+            fileController.abort();
+          }, effectiveTimeouts.networkTotalTimeoutMs)
+        : null;
+
     let isRetrying = false;
     let downloaded: {
       bytes: Uint8Array;
@@ -1340,10 +1442,11 @@ export async function downloadHostedLanguageFiles(
     try {
       downloaded = await downloadAndVerifyHostedFile(file, manifestUrl, {
         langName: lang.name,
-        signal,
-        timeouts: options?.timeouts,
+        signal: fileController.signal,
+        timeouts: effectiveTimeouts,
         onRetrying: () => {
           isRetrying = true;
+          currentFilePhase = 'checking';
           updateHostedFileDiagnostic(lang.code, file, {
             lastStatus: 'checking',
             lastError: 'Verification mismatch, retrying once...',
@@ -1366,6 +1469,7 @@ export async function downloadHostedLanguageFiles(
           );
         },
         onPhaseChange: (phase, info) => {
+          currentFilePhase = phase;
           if (phase === 'checking') {
             updateHostedFileDiagnostic(lang.code, file, {
               lastStatus: 'checking',
@@ -1414,7 +1518,24 @@ export async function downloadHostedLanguageFiles(
         },
       });
     } catch (err) {
+      if (fileTotalTimer !== null) clearTimeout(fileTotalTimer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
       if (isAbortError(err)) {
+        if (fileTotalTimedOut && !signal?.aborted) {
+          const timedOutPhaseSnapshot = currentFilePhase as HostedDiagnosticPhase;
+          const timeoutMsg = formatStoppedPhaseMessage(lang.name, file, timedOutPhaseSnapshot);
+          updateHostedFileDiagnostic(lang.code, file, {
+            lastStatus: 'failed',
+            lastError: timeoutMsg,
+          });
+          failedFiles.push({
+            languageCode: lang.code,
+            file,
+            error: timeoutMsg,
+            kind: timedOutPhaseSnapshot === 'checking' ? 'verification' : 'network',
+          });
+          continue;
+        }
         updateHostedFileDiagnostic(lang.code, file, {
           lastStatus: 'cancelled',
           lastError: 'Cancelled',
@@ -1443,8 +1564,13 @@ export async function downloadHostedLanguageFiles(
       continue;
     }
 
-    throwIfAborted(signal);
+    if (signal?.aborted) {
+      if (fileTotalTimer !== null) clearTimeout(fileTotalTimer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
+      throw new DOMException('Download cancelled', 'AbortError');
+    }
 
+    currentFilePhase = 'importing';
     updateHostedFileDiagnostic(lang.code, file, {
       lastStatus: 'importing',
       httpStatus: downloaded.httpStatus,
@@ -1468,8 +1594,14 @@ export async function downloadHostedLanguageFiles(
       const uniqueImportId = `hosted-${lang.code}-${file.id}-${Date.now()}-${idx}`;
       let createdImportId = uniqueImportId;
       let executionThread: 'worker' | 'main-thread' | undefined = undefined;
+      let rowsImported = 0;
 
-      if (file.kind === 'dictionary' || file.kind === 'frequency' || file.kind === 'forms') {
+      if (
+        file.kind === 'dictionary' ||
+        file.kind === 'frequency' ||
+        file.kind === 'forms' ||
+        file.kind === 'kanji-levels'
+      ) {
         emitProgress(
           {
             languageCode: lang.code,
@@ -1499,18 +1631,17 @@ export async function downloadHostedLanguageFiles(
             manifestVersion: manifest.version,
             sha256: file.sha256 || downloaded.actualSha256,
             variant: file.variant,
+            format: file.format,
             fileUrl: downloaded.resolvedUrl,
             description: fileLabel,
             version: manifest.version,
-            signal,
+            signal: fileController.signal,
             skipInstalledPackUpdate: true,
-            workerStartupTimeoutMs: options?.timeouts?.workerStartupTimeoutMs,
-            importNoProgressTimeoutMs:
-              options?.timeouts?.importNoProgressTimeoutMs ??
-              options?.timeouts?.phaseNoProgressTimeoutMs ??
-              PHASE_NO_PROGRESS_TIMEOUT_MS,
+            workerStartupTimeoutMs: effectiveTimeouts.workerStartupTimeoutMs,
+            importNoProgressTimeoutMs: effectiveTimeouts.importNoProgressTimeoutMs,
             onProgress: (pct, stage, meta) => {
               const phase = meta?.phase || 'importing';
+              currentFilePhase = phase;
               if (phase === 'saving' && savingStartedAt === 0) {
                 savingStartedAt = Date.now();
                 updateHostedFileDiagnostic(lang.code, file, {
@@ -1545,8 +1676,10 @@ export async function downloadHostedLanguageFiles(
         );
         createdImportId = importRes.importId;
         executionThread = importRes.executionThread;
+        rowsImported = importRes.importedCount;
       } else {
         // kind === 'credits'
+        currentFilePhase = 'saving';
         savingStartedAt = Date.now();
         updateHostedFileDiagnostic(lang.code, file, { lastStatus: 'saving' });
         emitProgress(
@@ -1606,7 +1739,7 @@ export async function downloadHostedLanguageFiles(
       }
       const importElapsedMs = Math.max(0, savingStartedAt - importStartedAt);
 
-      // Safely remove superseded hosted imports (same hostedFileId or explicit replaces / common->full)
+      // Safely remove superseded hosted imports (same hostedFileId or explicit replaces / variant switch)
       const currentLangImports = await db.imports
         .where('languageCode')
         .equals(lang.code)
@@ -1619,9 +1752,9 @@ export async function downloadHostedLanguageFiles(
         if (file.replaces && imp.hostedFileId === file.replaces) return true;
         if (
           file.kind === 'dictionary' &&
-          file.variant === 'full' &&
           imp.kind === 'dictionary' &&
-          imp.variant === 'common'
+          ((file.variant === 'full' && imp.variant === 'common') ||
+            (file.variant === 'common' && imp.variant === 'full'))
         ) {
           return true;
         }
@@ -1637,6 +1770,7 @@ export async function downloadHostedLanguageFiles(
       updateHostedFileDiagnostic(lang.code, file, {
         lastStatus: 'ok',
         executionThread,
+        rowsImported,
         phaseSecondsPatch: {
           importing: roundSeconds(importElapsedMs),
           saving: roundSeconds(savingElapsedMs),
@@ -1665,6 +1799,25 @@ export async function downloadHostedLanguageFiles(
       );
     } catch (err) {
       if (isAbortError(err)) {
+        if (fileTotalTimedOut && !signal?.aborted) {
+          const timeoutMsg = formatStoppedPhaseMessage(lang.name, file, currentFilePhase);
+          updateHostedFileDiagnostic(lang.code, file, {
+            lastStatus: 'failed',
+            phaseSecondsPatch: {
+              [currentFilePhase === 'saving' ? 'saving' : 'importing']: roundSeconds(
+                Math.max(1, Date.now() - importStartedAt)
+              ),
+            },
+            lastError: timeoutMsg,
+          });
+          failedFiles.push({
+            languageCode: lang.code,
+            file,
+            error: timeoutMsg,
+            kind: 'import',
+          });
+          continue;
+        }
         updateHostedFileDiagnostic(lang.code, file, {
           lastStatus: 'cancelled',
           lastError: 'Cancelled',
@@ -1692,6 +1845,9 @@ export async function downloadHostedLanguageFiles(
         error: errMsg,
         kind: 'import',
       });
+    } finally {
+      if (fileTotalTimer !== null) clearTimeout(fileTotalTimer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
     }
   }
 
@@ -1744,6 +1900,52 @@ export async function installCompleteHostedDictionary(
 }
 
 /**
+ * Installs the smaller common-words dictionary variant for an already-installed language,
+ * replacing the complete dictionary cleanly.
+ */
+export async function installCommonHostedDictionary(
+  lang: HostedCatalogLanguage,
+  manifest: HostedCatalogManifest,
+  manifestUrl: string,
+  options?: {
+    signal?: AbortSignal;
+    timeouts?: HostedWatchdogTimeouts;
+    onProgress?: (progress: HostedFileDownloadProgress) => void;
+  }
+): Promise<HostedLanguageInstallResult> {
+  const commonFile = lang.files.find(
+    (f) => f.kind === 'dictionary' && f.variant === 'common'
+  );
+  if (!commonFile) {
+    throw new Error(`No common-words dictionary found for ${lang.name}.`);
+  }
+  return downloadHostedLanguageFiles(lang, manifest, manifestUrl, {
+    filesToInstall: [commonFile],
+    signal: options?.signal,
+    timeouts: options?.timeouts,
+    onProgress: options?.onProgress,
+  });
+}
+
+/**
+ * Explicitly removes ONLY manually imported dictionary files for a language
+ * (e.g. when the user confirms replacing own imports with the hosted dictionary).
+ */
+export async function removeManualDictionaryImports(
+  languageCode: string
+): Promise<number> {
+  const imports = await db.imports.where('languageCode').equals(languageCode).toArray();
+  const manualDicts = imports.filter(
+    (imp) => imp.sourceTag !== 'hosted' && imp.kind === 'dictionary'
+  );
+  for (const imp of manualDicts) {
+    await deleteImportInBatches(imp.importId);
+  }
+  await syncInstalledPackRecordFromImports(languageCode);
+  return manualDicts.length;
+}
+
+/**
  * Developer utility: downloads and verifies all files for a single language WITHOUT importing
  * into IndexedDB dictionary/frequency/forms tables, updating per-file diagnostics and returning results.
  */
@@ -1767,6 +1969,11 @@ export async function testHostedLanguageFiles(
     const file = targets[i];
     const resolvedUrl = resolveHostedFileUrl(file.url, manifestUrl);
     const label = file.label || `${lang.name} (${file.kind})`;
+    const effectiveTimeouts = getHostedFileTimeoutDefaults(
+      lang.code,
+      file,
+      options?.timeouts
+    );
 
     updateHostedFileDiagnostic(lang.code, file, {
       lastStatus: 'downloading',
@@ -1776,6 +1983,7 @@ export async function testHostedLanguageFiles(
       expectedSha256: file.sha256,
       computedSha256: undefined,
       phaseSeconds: {},
+      rowsImported: undefined,
       lastError: undefined,
     });
 
@@ -1784,7 +1992,7 @@ export async function testHostedLanguageFiles(
       const downloaded = await downloadAndVerifyHostedFile(file, manifestUrl, {
         langName: lang.name,
         signal: options?.signal,
-        timeouts: options?.timeouts,
+        timeouts: effectiveTimeouts,
         onPhaseChange: (phase, info) => {
           updateHostedFileDiagnostic(lang.code, file, {
             lastStatus: phase,
