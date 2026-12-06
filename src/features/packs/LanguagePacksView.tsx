@@ -2,19 +2,17 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { getAllLanguagePacks } from '../../packs/registry';
 import {
   db,
-  getDictionaryMeta,
   getImports,
   deleteImportInBatches,
-  reindexEnglishGlosses,
   clearAllLanguageData,
   clearUserStudyData,
   lookupFrequencyRank,
-  type DictionaryMetaItem,
   type ImportRecord,
   type ImportKind,
   type JmdictEntryItem,
   type KanjiEntryItem,
 } from '../../db/db';
+import { formatPackBytes } from '../../core/languagePack';
 import { collectNormalizedForms, normalizeLookupKey } from '../../core/textNormalize';
 import { deriveBandFromRank } from '../../packs/japanese/jmdictFrequency';
 import {
@@ -69,7 +67,6 @@ import {
   Sparkles,
   Info,
   Lock,
-  RefreshCw,
   FileText,
   Layers,
   ShieldCheck,
@@ -79,6 +76,10 @@ import {
   ChevronDown,
   ChevronUp,
 } from 'lucide-react';
+
+const SAMPLE_DICTIONARY_SIZE_LABEL = formatPackBytes(
+  new TextEncoder().encode(JSON.stringify(JAPANESE_DICTIONARY_SAMPLE)).length
+);
 
 export const LanguagePacksView: React.FC = () => {
   const { activeLanguageId, setActiveLanguage } = useAppStore();
@@ -95,7 +96,6 @@ export const LanguagePacksView: React.FC = () => {
   const [kuromojiProgress, setKuromojiProgress] = useState(0);
 
   // JMdict dictionary pack state
-  const [dictMeta, setDictMeta] = useState<DictionaryMetaItem | null>(null);
   const [actualJmdictCount, setActualJmdictCount] = useState<number>(0);
   const [dictCountByLang, setDictCountByLang] = useState<Record<string, number>>({});
   const [freqCountByLang, setFreqCountByLang] = useState<Record<string, number>>({});
@@ -223,20 +223,6 @@ export const LanguagePacksView: React.FC = () => {
     progressText: '',
   });
 
-  // Re-indexing modal state
-  const [reindexState, setReindexState] = useState<{
-    isOpen: boolean;
-    inProgress: boolean;
-    progressPct: number;
-    statusText: string;
-    result?: string;
-  }>({
-    isOpen: false,
-    inProgress: false,
-    progressPct: 0,
-    statusText: '',
-  });
-
   const workerRef = useRef<Worker | null>(null);
 
   // Load all live status values from IndexedDB and Cache Storage
@@ -257,8 +243,6 @@ export const LanguagePacksView: React.FC = () => {
         .filter((r) => !r.kinds?.includes('sentences'))
         .count();
       setActualJmdictCount(count);
-      const meta = await getDictionaryMeta('ja');
-      setDictMeta(meta);
 
       const packs = getAllLanguagePacks();
       const nextDictCounts: Record<string, number> = {};
@@ -590,42 +574,6 @@ export const LanguagePacksView: React.FC = () => {
         ...prev,
         inProgress: false,
         progressText: `Error: ${err?.message || 'Deletion failed'}`,
-      }));
-    }
-  };
-
-  // Re-index English glosses handler
-  const handleReindex = async (languageCode = 'ja') => {
-    setReindexState({
-      isOpen: true,
-      inProgress: true,
-      progressPct: 0,
-      statusText: 'Scanning entries for non-English glosses...',
-    });
-
-    try {
-      const result = await reindexEnglishGlosses(languageCode, (pct, processed, total) => {
-        setReindexState((prev) => ({
-          ...prev,
-          progressPct: pct,
-          statusText: `Re-indexing senses: ${processed.toLocaleString()} / ${total.toLocaleString()}`,
-        }));
-      });
-
-      setReindexState((prev) => ({
-        ...prev,
-        inProgress: false,
-        progressPct: 100,
-        statusText: 'Re-index complete!',
-        result: `All entries verified. Cleaned ${result.cleanedCount} senses to guarantee English-only definitions.`,
-      }));
-
-      await loadAllStatuses();
-    } catch (err: any) {
-      setReindexState((prev) => ({
-        ...prev,
-        inProgress: false,
-        statusText: `Re-indexing failed: ${err?.message || 'Unknown error'}`,
       }));
     }
   };
@@ -1104,7 +1052,7 @@ export const LanguagePacksView: React.FC = () => {
                       <div className="flex items-center gap-3 pt-1 text-[11px] text-slate-400">
                         <span>Entries: {JAPANESE_DICTIONARY_SAMPLE.length}</span>
                         <span>•</span>
-                        <span>Size: ~12 KB</span>
+                        <span>Size: {SAMPLE_DICTIONARY_SIZE_LABEL}</span>
                         <span>•</span>
                         <span className="text-emerald-600 dark:text-emerald-400 font-medium">
                           Always Available
@@ -1574,17 +1522,6 @@ export const LanguagePacksView: React.FC = () => {
                           </div>
 
                           <div className="flex items-center gap-2 self-end md:self-center">
-                            {item.hasNonEnglishGlosses && (
-                              <button
-                                onClick={() => handleReindex(pack.id)}
-                                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-xs font-semibold transition"
-                                title="Re-index to verify English glosses only"
-                              >
-                                <RefreshCw className="w-3 h-3" />
-                                Re-index
-                              </button>
-                            )}
-
                             {/* Individual Delete button with confirmation (Requirement 4 & 7) */}
                             <button
                               onClick={() => openDeleteImportModal(item)}
@@ -2162,49 +2099,6 @@ export const LanguagePacksView: React.FC = () => {
                   className="px-4 py-2 text-xs font-bold rounded-xl bg-rose-600 hover:bg-rose-700 text-white shadow-sm transition active:scale-95"
                 >
                   Confirm & Delete
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Re-indexing Progress Modal */}
-      {reindexState.isOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-md bg-[var(--surface)] border border-[var(--border)] rounded-3xl shadow-2xl p-6 space-y-4">
-            <div className="flex items-center gap-2">
-              <RefreshCw className={`w-5 h-5 text-indigo-600 ${reindexState.inProgress ? 'animate-spin' : ''}`} />
-              <h3 className="font-bold text-base text-[var(--text)]">
-                Re-indexing Senses
-              </h3>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex justify-between text-xs font-semibold text-[var(--text-secondary)]">
-                <span>{reindexState.statusText}</span>
-                <span className="font-mono text-indigo-600">{reindexState.progressPct}%</span>
-              </div>
-              <div className="w-full h-2.5 bg-[var(--surface-muted)] rounded-full overflow-hidden">
-                <div
-                  style={{ width: `${reindexState.progressPct}%` }}
-                  className="h-full bg-indigo-600 transition-all duration-150"
-                />
-              </div>
-              {reindexState.result && (
-                <p className="text-xs text-emerald-600 dark:text-emerald-400 font-medium pt-1">
-                  {reindexState.result}
-                </p>
-              )}
-            </div>
-
-            {!reindexState.inProgress && (
-              <div className="flex justify-end pt-2 border-t border-[var(--border)]">
-                <button
-                  onClick={() => setReindexState((prev) => ({ ...prev, isOpen: false }))}
-                  className="px-4 py-2 text-xs font-bold rounded-xl bg-indigo-600 text-white hover:bg-indigo-700"
-                >
-                  Done
                 </button>
               </div>
             )}

@@ -342,7 +342,10 @@ export const DeveloperPackRegistryPanel: React.FC<DeveloperPackRegistryPanelProp
             Included Packs Registry (Developer)
           </h3>
           <p className="text-xs text-[var(--text-muted)] tabular-nums">
-            {packs.length} active bundled packs across 10 languages
+            {(() => {
+              const langCount = new Set(packs.map((p) => p.languageId)).size;
+              return `${packs.length} active bundled packs across ${langCount} ${langCount === 1 ? 'language' : 'languages'}`;
+            })()}
             {removedDefaultIds.length > 0 ? ` · ${removedDefaultIds.length} excluded` : ''}
             {customPackCount > 0 ? ` · ${customPackCount} custom` : ''}
           </p>

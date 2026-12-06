@@ -3,7 +3,6 @@ import { db, type DocumentItem, type WordStatusType } from '../db/db';
 import { ensureDefaultDeck } from '../db/cards';
 import { getInstalledLanguageIds } from '../core/packManager';
 import { logEvent } from '../core/eventLogger';
-import { DEFAULT_GEMINI_MODEL, getStoredModel, setStoredModel } from '../ai/gemini';
 
 import type { ZhPinyinMode } from '../core/pinyinUtils';
 import { getStudySettings, saveStudySettings } from '../core/studySettings';
@@ -32,8 +31,6 @@ interface AppState {
   wordStatuses: Record<string, WordStatusType>;
   isLoadingStatuses: boolean;
 
-  geminiModel: string;
-
   // Actions
   setActiveLanguage: (langId: string) => Promise<void>;
   refreshInstalledLanguages: () => Promise<void>;
@@ -47,7 +44,6 @@ interface AppState {
   setShowLevelsForLanguage: (langId: string, enabled: boolean) => Promise<void>;
   setColorByLevelForLanguage: (langId: string, enabled: boolean) => Promise<void>;
   setFontSize: (size: FontSize) => Promise<void>;
-  setGeminiModel: (model: string) => Promise<void>;
   setActiveDocument: (doc: DocumentItem | null) => void;
   loadInitialSettings: () => Promise<void>;
   loadWordStatuses: (langId?: string) => Promise<void>;
@@ -72,7 +68,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeDocument: null,
   wordStatuses: {},
   isLoadingStatuses: false,
-  geminiModel: DEFAULT_GEMINI_MODEL,
 
   setActiveLanguage: async (langId: string) => {
     const currentDoc = get().activeDocument;
@@ -171,12 +166,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     await db.settings.put({ key: 'fontSize', value: fontSize });
   },
 
-  setGeminiModel: async (model: string) => {
-    const cleanModel = model.trim() || DEFAULT_GEMINI_MODEL;
-    set({ geminiModel: cleanModel });
-    await setStoredModel(cleanModel);
-  },
-
   setActiveDocument: (doc: DocumentItem | null) => {
     set({
       activeDocument: doc,
@@ -186,6 +175,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   loadInitialSettings: async () => {
     try {
+      await db.settings.bulkDelete(['geminiApiKey', 'geminiModel']).catch(() => {});
+
       const langSetting = await db.settings.get('activeLanguageId');
       const themeSetting = await db.settings.get('theme');
       const furiganaSetting = await db.settings.get('furiganaMode');
@@ -195,7 +186,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const colorSetting = await db.settings.get('colorCodingEnabled');
       const jlptUnderlineSetting = await db.settings.get('jlptUnderlineEnabled');
       const fontSetting = await db.settings.get('fontSize');
-      const storedModel = await getStoredModel();
 
       const localTheme = typeof localStorage !== 'undefined' ? (localStorage.getItem('linguaforge_theme') as AppTheme) : null;
       const activeLang = langSetting?.value || 'ja';
@@ -230,7 +220,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         showLevelsByLang,
         colorByLevelByLang,
         fontSize: activeFont,
-        geminiModel: storedModel || DEFAULT_GEMINI_MODEL,
       });
 
       applyThemeToDocument(activeTheme);

@@ -1244,57 +1244,6 @@ export async function deleteJmdictInBatches(
 }
 
 /**
- * Re-indexes stored entries to ensure all glosses are strictly English.
- */
-export async function reindexEnglishGlosses(
-  packId = 'ja',
-  onProgress?: (percent: number, processed: number, total: number) => void
-): Promise<{ cleanedCount: number }> {
-  const entries = await db.jmdictEntries.where('languageCode').equals(packId).toArray();
-  const total = entries.length;
-  if (total === 0) return { cleanedCount: 0 };
-
-  const BATCH_SIZE = 2000;
-  let processed = 0;
-  let cleanedCount = 0;
-
-  for (let i = 0; i < total; i += BATCH_SIZE) {
-    const chunk = entries.slice(i, i + BATCH_SIZE);
-    const updates: JmdictEntryItem[] = [];
-
-    for (const item of chunk) {
-      let itemModified = false;
-      const cleanSenses = item.senses.map((s) => {
-        // Remove non-English entries if any
-        return s;
-      });
-
-      if (itemModified) {
-        updates.push({ ...item, senses: cleanSenses });
-        cleanedCount++;
-      }
-    }
-
-    if (updates.length > 0) {
-      await db.jmdictEntries.bulkPut(updates);
-    }
-
-    processed += chunk.length;
-    const pct = Math.min(100, Math.round((processed / total) * 100));
-    onProgress?.(pct, processed, total);
-    await new Promise((r) => setTimeout(r, 5));
-  }
-
-  // Update import flags
-  const languageImports = await db.imports.where('languageCode').equals(packId).toArray();
-  for (const imp of languageImports) {
-    await db.imports.update(imp.importId, { hasNonEnglishGlosses: false });
-  }
-
-  return { cleanedCount };
-}
-
-/**
  * Clears all language data (dictionaries, imported datasets, downloaded assets, cache).
  * Strictly preserves user study data: flashcards, reading history, saved documents, and settings.
  */
