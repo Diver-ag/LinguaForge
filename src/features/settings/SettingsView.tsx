@@ -24,6 +24,8 @@ import {
   getDeveloperSettings,
   getEffectiveDeckLimits,
   getStudySettings,
+  isFormerDefaultHostedManifestUrl,
+  resetHostedManifestUrl,
   saveDeckStudySettings,
   saveDeveloperSettings,
   saveStudySettings,
@@ -414,19 +416,25 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSaveHostedManifestUrl = async () => {
-    const next = await saveDeveloperSettings({
-      hostedManifestUrl: manifestUrlInput.trim() || DEFAULT_HOSTED_MANIFEST_URL,
-    });
+    const trimmed = manifestUrlInput.trim();
+    const isCustom = Boolean(trimmed && !isFormerDefaultHostedManifestUrl(trimmed));
+    const next = await saveDeveloperSettings(
+      isCustom
+        ? { hostedManifestUrl: trimmed, hostedManifestUrlIsCustom: true }
+        : { hostedManifestUrl: undefined, hostedManifestUrlIsCustom: false }
+    );
     setDevSettings(next);
     setManifestUrlInput(next.hostedManifestUrl);
-    setManifestSavedToast('Catalog URL saved. Packs screen will use this manifest.');
+    setManifestSavedToast(
+      isCustom
+        ? 'Custom catalog URL saved. Packs screen will use this manifest.'
+        : 'Using default catalog manifest URL.'
+    );
     setTimeout(() => setManifestSavedToast(null), 2500);
   };
 
   const handleResetHostedManifestUrl = async () => {
-    const next = await saveDeveloperSettings({
-      hostedManifestUrl: DEFAULT_HOSTED_MANIFEST_URL,
-    });
+    const next = await resetHostedManifestUrl();
     setDevSettings(next);
     setManifestUrlInput(next.hostedManifestUrl);
     setManifestSavedToast('Reset to default catalog manifest URL.');
@@ -484,6 +492,7 @@ export const SettingsView: React.FC = () => {
           getStudySettings(),
         ]);
         setDevSettings(loadedDev);
+        setManifestUrlInput(loadedDev.hostedManifestUrl || DEFAULT_HOSTED_MANIFEST_URL);
         setStudySettings(loadedStudy);
         setRestoreMessage({ type: 'success', text: result.message });
       } else {

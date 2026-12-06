@@ -36,7 +36,17 @@ import {
   importCustomLanguageJsonOrCsv,
   resetImportWorkerStatusForTest,
 } from '../packManager';
-import { getDeveloperSettings, saveDeveloperSettings } from '../studySettings';
+import {
+  DEVELOPER_SETTINGS_KEY,
+  HOSTED_MANIFEST_CACHE_KEY,
+  LEGACY_HOSTED_MANIFEST_CACHE_KEY,
+  PACK_MANIFEST_URL_KEY,
+  getDeveloperSettings,
+  migrateHostedManifestUrlSettings,
+  resetHostedManifestUrl,
+  saveDeveloperSettings,
+} from '../studySettings';
+import { exportFullBackup, restoreFromBackup } from '../backup';
 import { getLanguagePack } from '../../packs/registry';
 
 function sha256Of(bytes: Uint8Array): string {
@@ -1082,6 +1092,205 @@ async function runTests() {
     await removeHostedLanguagePack('ja', { includeManual: true });
   } finally {
     globalThis.fetch = originalFetch;
+  }
+
+  // 15. Catalog Address Single Constant, Migration, Custom Flag, Cache Clearing, Reset Default & Backup/Restore
+  {
+    await db.settings.clear();
+
+    // 15a. Default URL is NOT stored in db.settings, even when saving unrelated developer settings
+    await saveDeveloperSettings({ showDeveloperTools: true });
+    let rawDevRow = await db.settings.get(DEVELOPER_SETTINGS_KEY);
+    assert.equal(rawDevRow?.value?.hostedManifestUrl, undefined);
+    assert.equal(rawDevRow?.value?.hostedManifestUrlIsCustom, false);
+    assert.equal((await getDeveloperSettings()).hostedManifestUrl, DEFAULT_HOSTED_MANIFEST_URL);
+
+    // 15b. Stored address marked hostedManifestUrlIsCustom: false is ignored and deleted
+    await db.settings.put({
+      key: DEVELOPER_SETTINGS_KEY,
+      value: {
+        showDeveloperTools: true,
+        includeDemoData: false,
+        hostedManifestUrlIsCustom: false,
+        hostedManifestUrl: 'https://stale-ignored.example.com/manifest.json',
+      },
+    });
+    const ignoredNonCustom = await getDeveloperSettings();
+    assert.equal(ignoredNonCustom.hostedManifestUrl, DEFAULT_HOSTED_MANIFEST_URL);
+    assert.equal(ignoredNonCustom.hostedManifestUrlIsCustom, false);
+    rawDevRow = await db.settings.get(DEVELOPER_SETTINGS_KEY);
+    assert.equal(rawDevRow?.value?.hostedManifestUrl, undefined);
+
+    // 15c. Migration removes former default URLs across versions/branches & /packs/manifest.json
+    const formerDefaultUrls = [
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@main/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@main/packs/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.1/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.2/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.0/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.1/manifest.json',
+      'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/manifest.json',
+    ];
+
+    for (const staleUrl of formerDefaultUrls) {
+      await db.settings.put({
+        key: DEVELOPER_SETTINGS_KEY,
+        value: {
+          showDeveloperTools: false,
+          includeDemoData: false,
+          hostedManifestUrl: staleUrl,
+        },
+      });
+      await db.settings.put({
+        key: HOSTED_MANIFEST_CACHE_KEY,
+        value: { cachedAt: Date.now(), manifestUrl: staleUrl, manifest: parsed },
+      });
+      await db.settings.put({
+        key: LEGACY_HOSTED_MANIFEST_CACHE_KEY,
+        value: { cachedAt: Date.now(), manifestUrl: staleUrl, manifest: parsed },
+      });
+
+      const migrated = await migrateHostedManifestUrlSettings();
+      assert.equal(migrated.hostedManifestUrl, DEFAULT_HOSTED_MANIFEST_URL, staleUrl);
+      assert.equal(migrated.hostedManifestUrlIsCustom, false, staleUrl);
+
+      const storedAfter = await db.settings.get(DEVELOPER_SETTINGS_KEY);
+      assert.equal(storedAfter?.value?.hostedManifestUrl, undefined, `Must strip stored default: ${staleUrl}`);
+      assert.equal(storedAfter?.value?.hostedManifestUrlIsCustom, false);
+
+      if (staleUrl !== DEFAULT_HOSTED_MANIFEST_URL) {
+        assert.equal(
+          await db.settings.get(HOSTED_MANIFEST_CACHE_KEY),
+          undefined,
+          `Cache must clear when migrating off ${staleUrl}`
+        );
+        assert.equal(
+          await db.settings.get(LEGACY_HOSTED_MANIFEST_CACHE_KEY),
+          undefined,
+          `Legacy cache must clear when migrating off ${staleUrl}`
+        );
+      }
+    }
+
+    // Legacy packManifestUrl key migration for former default and custom host
+    await db.settings.delete(DEVELOPER_SETTINGS_KEY);
+    await db.settings.put({
+      key: PACK_MANIFEST_URL_KEY,
+      value: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/manifest.json',
+    });
+    const migratedFromLegacyPackKey = await migrateHostedManifestUrlSettings();
+    assert.equal(migratedFromLegacyPackKey.hostedManifestUrl, DEFAULT_HOSTED_MANIFEST_URL);
+    assert.equal(migratedFromLegacyPackKey.hostedManifestUrlIsCustom, false);
+    assert.equal(await db.settings.get(PACK_MANIFEST_URL_KEY), undefined);
+
+    // 15d. Custom host URL stays custom and clears manifest cache on change / Reset Default
+    const customHostUrl = 'https://mirror.custom-host.org/linguaforge/manifest.json';
+    await db.settings.put({
+      key: DEVELOPER_SETTINGS_KEY,
+      value: {
+        showDeveloperTools: true,
+        includeDemoData: false,
+        hostedManifestUrl: customHostUrl,
+      },
+    });
+    const migratedCustom = await migrateHostedManifestUrlSettings();
+    assert.equal(migratedCustom.hostedManifestUrl, customHostUrl);
+    assert.equal(migratedCustom.hostedManifestUrlIsCustom, true);
+
+    await db.settings.put({
+      key: HOSTED_MANIFEST_CACHE_KEY,
+      value: {
+        cachedAt: Date.now(),
+        manifestUrl: 'https://other-old-host.example.com/manifest.json',
+        manifest: parsed,
+      },
+    });
+    // Reading cache for customHostUrl must reject & purge mismatched cached manifest
+    assert.equal(await getCachedHostedManifest(customHostUrl), null);
+    assert.equal(await db.settings.get(HOSTED_MANIFEST_CACHE_KEY), undefined);
+
+    // Populate matching cache, then change effective URL -> cache must clear
+    await db.settings.put({
+      key: HOSTED_MANIFEST_CACHE_KEY,
+      value: { cachedAt: Date.now(), manifestUrl: customHostUrl, manifest: parsed },
+    });
+    const customHostUrl2 = 'https://second.custom-host.org/manifest.json';
+    await saveDeveloperSettings({ hostedManifestUrl: customHostUrl2 });
+    assert.equal(await db.settings.get(HOSTED_MANIFEST_CACHE_KEY), undefined);
+    assert.equal(await getHostedManifestUrl(), customHostUrl2);
+
+    // Reset Default clears custom address + flag + cache
+    await db.settings.put({
+      key: HOSTED_MANIFEST_CACHE_KEY,
+      value: { cachedAt: Date.now(), manifestUrl: customHostUrl2, manifest: parsed },
+    });
+    await db.settings.put({
+      key: LEGACY_HOSTED_MANIFEST_CACHE_KEY,
+      value: { cachedAt: Date.now(), manifestUrl: customHostUrl2, manifest: parsed },
+    });
+    const afterReset = await resetHostedManifestUrl();
+    assert.equal(afterReset.hostedManifestUrl, DEFAULT_HOSTED_MANIFEST_URL);
+    assert.equal(afterReset.hostedManifestUrlIsCustom, false);
+    assert.equal((await db.settings.get(DEVELOPER_SETTINGS_KEY))?.value?.hostedManifestUrl, undefined);
+    assert.equal(await db.settings.get(HOSTED_MANIFEST_CACHE_KEY), undefined);
+    assert.equal(await db.settings.get(LEGACY_HOSTED_MANIFEST_CACHE_KEY), undefined);
+
+    // 15e. Backup does not carry default URL; restoring old backup with stale default keeps current default
+    const defaultBackupJson = await exportFullBackup();
+    const defaultBackupObj = JSON.parse(defaultBackupJson);
+    assert.equal(defaultBackupObj.languagePackMetadata.manifestUrl, undefined);
+    const devSettingInBackup = defaultBackupObj.settings.find(
+      (s: any) => s.key === DEVELOPER_SETTINGS_KEY
+    );
+    assert.equal(devSettingInBackup?.value?.hostedManifestUrl, undefined);
+    assert.equal(devSettingInBackup?.value?.hostedManifestUrlIsCustom, false);
+
+    // Simulate restoring an older backup that had @v3.2 and packManifestUrl=@v2.1
+    const staleOldBackup = {
+      ...defaultBackupObj,
+      settings: [
+        ...defaultBackupObj.settings.filter((s: any) => s.key !== DEVELOPER_SETTINGS_KEY),
+        {
+          key: DEVELOPER_SETTINGS_KEY,
+          value: {
+            showDeveloperTools: true,
+            includeDemoData: false,
+            hostedManifestUrl: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.2/manifest.json',
+          },
+        },
+        {
+          key: PACK_MANIFEST_URL_KEY,
+          value: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/manifest.json',
+        },
+      ],
+      languagePackMetadata: {
+        ...defaultBackupObj.languagePackMetadata,
+        manifestUrl: 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.0/manifest.json',
+      },
+    };
+    const staleRestoreRes = await restoreFromBackup(JSON.stringify(staleOldBackup));
+    assert.equal(staleRestoreRes.success, true);
+    const devAfterStaleRestore = await getDeveloperSettings();
+    assert.equal(devAfterStaleRestore.hostedManifestUrl, DEFAULT_HOSTED_MANIFEST_URL);
+    assert.equal(devAfterStaleRestore.hostedManifestUrlIsCustom, false);
+    assert.equal(
+      (await db.settings.get(DEVELOPER_SETTINGS_KEY))?.value?.hostedManifestUrl,
+      undefined
+    );
+
+    // Backup with a real custom host preserves custom URL cleanly
+    await saveDeveloperSettings({ hostedManifestUrl: customHostUrl });
+    const customBackupJson = await exportFullBackup();
+    const customBackupObj = JSON.parse(customBackupJson);
+    assert.equal(customBackupObj.languagePackMetadata.manifestUrl, customHostUrl);
+    await resetHostedManifestUrl();
+    const customRestoreRes = await restoreFromBackup(customBackupJson);
+    assert.equal(customRestoreRes.success, true);
+    const devAfterCustomRestore = await getDeveloperSettings();
+    assert.equal(devAfterCustomRestore.hostedManifestUrl, customHostUrl);
+    assert.equal(devAfterCustomRestore.hostedManifestUrlIsCustom, true);
   }
 
   console.log('ALL HOSTED CATALOG TESTS PASSED!');

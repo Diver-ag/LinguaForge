@@ -32,12 +32,15 @@ import {
   type RawPackEntryInput,
 } from './packImportEngine';
 import type { WorkerImportOutMessage } from './packImport.worker';
+import {
+  DEFAULT_HOSTED_MANIFEST_URL,
+  PACK_MANIFEST_URL_KEY,
+  getDeveloperSettings,
+  isFormerDefaultHostedManifestUrl,
+  saveDeveloperSettings,
+} from './studySettings';
 
-export const DEFAULT_PACK_MANIFEST_URL =
-  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/manifest.json';
-const LEGACY_DEFAULT_MANIFEST_URL =
-  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@main/packs/manifest.json';
-export const PACK_MANIFEST_URL_KEY = 'packManifestUrl';
+export { DEFAULT_HOSTED_MANIFEST_URL as DEFAULT_PACK_MANIFEST_URL, PACK_MANIFEST_URL_KEY };
 const INSTALLED_PACKS_SEEDED_KEY = 'installedPacksSeededV1';
 
 export interface CloudPackManifestItem {
@@ -99,25 +102,19 @@ export function isAbortError(err: unknown): boolean {
 }
 
 export async function getPackManifestUrl(): Promise<string> {
-  try {
-    const row = await db.settings.get(PACK_MANIFEST_URL_KEY);
-    if (row && typeof row.value === 'string' && row.value.trim()) {
-      const val = row.value.trim();
-      if (val === LEGACY_DEFAULT_MANIFEST_URL) {
-        return DEFAULT_PACK_MANIFEST_URL;
-      }
-      return val;
-    }
-  } catch {
-    // Ignore DB errors
-  }
-  return DEFAULT_PACK_MANIFEST_URL;
+  const dev = await getDeveloperSettings();
+  return dev.hostedManifestUrl;
 }
 
 export async function setPackManifestUrl(url: string): Promise<string> {
-  const clean = url.trim() || DEFAULT_PACK_MANIFEST_URL;
-  await db.settings.put({ key: PACK_MANIFEST_URL_KEY, value: clean });
-  return clean;
+  const trimmed = url.trim();
+  const isCustom = Boolean(trimmed && !isFormerDefaultHostedManifestUrl(trimmed));
+  const saved = await saveDeveloperSettings(
+    isCustom
+      ? { hostedManifestUrl: trimmed, hostedManifestUrlIsCustom: true }
+      : { hostedManifestUrl: undefined, hostedManifestUrlIsCustom: false }
+  );
+  return saved.hostedManifestUrl;
 }
 
 export async function ensureInitialInstalledPacks(): Promise<void> {

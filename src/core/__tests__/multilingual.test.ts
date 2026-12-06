@@ -369,14 +369,14 @@ async function runTests() {
   assert.ok(await db.decks.get(getDefaultDeckId('de')));
   console.log('PASS: Pack install (starter fallback), cancel AbortError, custom JSON/CSV, and safe removal');
 
-  // 7. Cloud Pack Loader v2.1: manifest URL, v2 { entries, forms }, packForms O(1) lookup, Mandarin longest-match, Japanese deinflection & merger
+  // 7. Cloud Pack Loader: unified manifest URL (@v5.0), v2 { entries, forms }, packForms O(1) lookup, Mandarin longest-match, Japanese deinflection & merger
   assert.equal(
     DEFAULT_PACK_MANIFEST_URL,
-    'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/manifest.json'
+    'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/manifest.json'
   );
   assert.equal(
     resolveManifestPackUrl({ file: 'zh.json.gz', version: '2.1.0' }, DEFAULT_PACK_MANIFEST_URL),
-    'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/zh.json.gz'
+    'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/zh.json.gz'
   );
   assert.equal(mapFrequencyRankToLevel('de', 800), '1');
   assert.equal(mapFrequencyRankToLevel('de', 1500), '2');
@@ -421,7 +421,7 @@ async function runTests() {
     if (url === DEFAULT_PACK_MANIFEST_URL) {
       return new Response(
         JSON.stringify({
-          manifestVersion: '2.1',
+          manifestVersion: '5.0',
           packs: {
             zh: { file: 'zh.json.gz', version: '2.1.0', entryCount: 2, sizeBytes: gzZhBuffer.byteLength },
             pt: { file: 'pt.json.gz', version: '2.1.0', entryCount: 2, sizeBytes: gzPtBuffer.byteLength },
@@ -431,19 +431,19 @@ async function runTests() {
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     }
-    if (url === 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/zh.json.gz') {
+    if (url === 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/zh.json.gz') {
       return new Response(new Uint8Array(gzZhBuffer), {
         status: 200,
         headers: { 'content-length': String(gzZhBuffer.byteLength) },
       });
     }
-    if (url === 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/pt.json.gz') {
+    if (url === 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/pt.json.gz') {
       return new Response(new Uint8Array(gzPtBuffer), {
         status: 200,
         headers: { 'content-length': String(gzPtBuffer.byteLength) },
       });
     }
-    if (url === 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/es.json.gz') {
+    if (url === 'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/es.json.gz') {
       return new Response(new Uint8Array(gzEsBuffer), {
         status: 200,
         headers: { 'content-length': String(gzEsBuffer.byteLength) },

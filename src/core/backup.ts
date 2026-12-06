@@ -1,6 +1,15 @@
 import { db, type CardItem, type FlashcardItem } from '../db/db';
 import { ensureAllDefaultDecks, ensureDefaultDeck } from '../db/cards';
 import { logEvent } from './eventLogger';
+import {
+  DEVELOPER_SETTINGS_KEY,
+  HOSTED_MANIFEST_CACHE_KEY,
+  LEGACY_HOSTED_MANIFEST_CACHE_KEY,
+  PACK_MANIFEST_URL_KEY,
+  clearHostedManifestCache,
+  isFormerDefaultHostedManifestUrl,
+  migrateHostedManifestUrlSettings,
+} from './studySettings';
 
 export interface LinguaForgeBackupData {
   version: number;
@@ -21,7 +30,7 @@ export interface LinguaForgeBackupData {
     installedLanguageIds: string[];
     versions: Record<string, string>;
     activeLanguageId: string;
-    manifestUrl: string;
+    manifestUrl?: string;
     developerMode: boolean;
   };
   eventLogs: any[];
@@ -51,8 +60,38 @@ function base64ToUint8(b64: string): Uint8Array {
   return out;
 }
 
-const DEFAULT_MANIFEST_URL =
-  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v2.1/packs/manifest.json';
+function resolveBackupCustomManifestUrl(
+  rawSettings: any[] | undefined,
+  metaManifestUrl?: string
+): string | undefined {
+  const list = Array.isArray(rawSettings) ? rawSettings : [];
+  const devVal = list.find((s) => s?.key === DEVELOPER_SETTINGS_KEY)?.value;
+  const packVal = list.find((s) => s?.key === PACK_MANIFEST_URL_KEY)?.value;
+
+  const devExplicitlyNotCustom = devVal?.hostedManifestUrlIsCustom === false;
+  if (!devExplicitlyNotCustom && typeof devVal?.hostedManifestUrl === 'string') {
+    const trimmed = devVal.hostedManifestUrl.trim();
+    if (trimmed && !isFormerDefaultHostedManifestUrl(trimmed)) {
+      return trimmed;
+    }
+  }
+
+  if (!devExplicitlyNotCustom && typeof packVal === 'string') {
+    const trimmed = packVal.trim();
+    if (trimmed && !isFormerDefaultHostedManifestUrl(trimmed)) {
+      return trimmed;
+    }
+  }
+
+  if (!devExplicitlyNotCustom && typeof metaManifestUrl === 'string') {
+    const trimmed = metaManifestUrl.trim();
+    if (trimmed && !isFormerDefaultHostedManifestUrl(trimmed)) {
+      return trimmed;
+    }
+  }
+
+  return undefined;
+}
 
 export async function exportFullBackup(): Promise<string> {
   const [
@@ -83,15 +122,25 @@ export async function exportFullBackup(): Promise<string> {
     db.eventLogs.toArray(),
   ]);
 
+  const customManifestUrl = resolveBackupCustomManifestUrl(settings);
+
   const cleanSettings = settings
-    .filter((s) => s.key !== 'demoSyntheticMeta')
+    .filter(
+      (s) =>
+        s.key !== 'demoSyntheticMeta' &&
+        s.key !== PACK_MANIFEST_URL_KEY &&
+        s.key !== HOSTED_MANIFEST_CACHE_KEY &&
+        s.key !== LEGACY_HOSTED_MANIFEST_CACHE_KEY
+    )
     .map((s) =>
-      s.key === 'developerSettings'
+      s.key === DEVELOPER_SETTINGS_KEY
         ? {
-            key: 'developerSettings',
+            key: DEVELOPER_SETTINGS_KEY,
             value: {
               showDeveloperTools: Boolean(s.value?.showDeveloperTools),
               includeDemoData: false,
+              hostedManifestUrlIsCustom: Boolean(customManifestUrl),
+              ...(customManifestUrl ? { hostedManifestUrl: customManifestUrl } : {}),
             },
           }
         : s
@@ -102,19 +151,20 @@ export async function exportFullBackup(): Promise<string> {
   const activeLanguageId = String(
     settingsMap.get('activeLanguageId') || settingsMap.get('activeLanguage') || 'ja'
   );
-  const manifestUrl = String(settingsMap.get('packManifestUrl') || DEFAULT_MANIFEST_URL);
-  const developerMode = Boolean(settingsMap.get('developerSettings')?.showDeveloperTools);
+  const developerMode = Boolean(settingsMap.get(DEVELOPER_SETTINGS_KEY)?.showDeveloperTools);
 
   if (!settingsMap.has('activeLanguageId')) {
     cleanSettings.push({ key: 'activeLanguageId', value: activeLanguageId });
   }
-  if (!settingsMap.has('packManifestUrl')) {
-    cleanSettings.push({ key: 'packManifestUrl', value: manifestUrl });
-  }
-  if (!settingsMap.has('developerSettings')) {
+  if (!settingsMap.has(DEVELOPER_SETTINGS_KEY)) {
     cleanSettings.push({
-      key: 'developerSettings',
-      value: { showDeveloperTools: developerMode, includeDemoData: false },
+      key: DEVELOPER_SETTINGS_KEY,
+      value: {
+        showDeveloperTools: developerMode,
+        includeDemoData: false,
+        hostedManifestUrlIsCustom: Boolean(customManifestUrl),
+        ...(customManifestUrl ? { hostedManifestUrl: customManifestUrl } : {}),
+      },
     });
   }
 
@@ -148,7 +198,7 @@ export async function exportFullBackup(): Promise<string> {
       installedLanguageIds: installedLanguagePacks.map((p) => p.languageId).filter(Boolean),
       versions,
       activeLanguageId,
-      manifestUrl,
+      ...(customManifestUrl ? { manifestUrl: customManifestUrl } : {}),
       developerMode,
     },
     eventLogs,
@@ -421,17 +471,32 @@ export async function restoreFromBackup(jsonData: string): Promise<{ success: bo
           await db.lookups.clear();
           if (data.lookups.length > 0) await db.lookups.bulkPut(data.lookups);
         }
+        const restoredCustomManifestUrl = resolveBackupCustomManifestUrl(
+          data.settings,
+          data.languagePackMetadata?.manifestUrl
+        );
+
         if (Array.isArray(data.settings)) {
           await db.settings.clear();
           const cleanSettings = data.settings
-            .filter((s: any) => s?.key !== 'demoSyntheticMeta')
+            .filter(
+              (s: any) =>
+                s?.key !== 'demoSyntheticMeta' &&
+                s?.key !== PACK_MANIFEST_URL_KEY &&
+                s?.key !== HOSTED_MANIFEST_CACHE_KEY &&
+                s?.key !== LEGACY_HOSTED_MANIFEST_CACHE_KEY
+            )
             .map((s: any) =>
-              s?.key === 'developerSettings'
+              s?.key === DEVELOPER_SETTINGS_KEY
                 ? {
-                    key: 'developerSettings',
+                    key: DEVELOPER_SETTINGS_KEY,
                     value: {
                       showDeveloperTools: Boolean(s.value?.showDeveloperTools),
                       includeDemoData: false,
+                      hostedManifestUrlIsCustom: Boolean(restoredCustomManifestUrl),
+                      ...(restoredCustomManifestUrl
+                        ? { hostedManifestUrl: restoredCustomManifestUrl }
+                        : {}),
                     },
                   }
                 : s
@@ -443,16 +508,24 @@ export async function restoreFromBackup(jsonData: string): Promise<{ success: bo
           if (meta.activeLanguageId) {
             await db.settings.put({ key: 'activeLanguageId', value: meta.activeLanguageId });
           }
-          if (meta.manifestUrl) {
-            await db.settings.put({ key: 'packManifestUrl', value: meta.manifestUrl });
-          }
-          if (typeof meta.developerMode === 'boolean') {
-            await db.settings.put({
-              key: 'developerSettings',
-              value: { showDeveloperTools: meta.developerMode, includeDemoData: false },
-            });
-          }
+          const existingDev = await db.settings.get(DEVELOPER_SETTINGS_KEY);
+          const showDeveloperTools =
+            typeof meta.developerMode === 'boolean'
+              ? meta.developerMode
+              : Boolean(existingDev?.value?.showDeveloperTools);
+          await db.settings.put({
+            key: DEVELOPER_SETTINGS_KEY,
+            value: {
+              showDeveloperTools,
+              includeDemoData: false,
+              hostedManifestUrlIsCustom: Boolean(restoredCustomManifestUrl),
+              ...(restoredCustomManifestUrl
+                ? { hostedManifestUrl: restoredCustomManifestUrl }
+                : {}),
+            },
+          });
         }
+        await db.settings.delete(PACK_MANIFEST_URL_KEY).catch(() => {});
         if (Array.isArray(data.flashcards)) {
           await db.flashcards.clear();
           if (data.flashcards.length > 0) await db.flashcards.bulkPut(data.flashcards);
@@ -573,6 +646,9 @@ export async function restoreFromBackup(jsonData: string): Promise<{ success: bo
         }
       }
     );
+
+    await clearHostedManifestCache();
+    await migrateHostedManifestUrlSettings();
 
     // Guarantee default decks exist after restore
     await ensureAllDefaultDecks();

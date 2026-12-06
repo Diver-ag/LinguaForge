@@ -74,25 +74,64 @@ export function getColorByLevelForLanguage(
 export const STUDY_SETTINGS_KEY = 'studySettings';
 export const DEVELOPER_SETTINGS_KEY = 'developerSettings';
 export const DEMO_SYNTHETIC_META_KEY = 'demoSyntheticMeta';
+export const PACK_MANIFEST_URL_KEY = 'packManifestUrl';
+
+export const HOSTED_MANIFEST_CACHE_KEY = 'hostedCatalogManifestCache';
+export const LEGACY_HOSTED_MANIFEST_CACHE_KEY = 'hostedManifestCacheV1';
+export const LOCAL_STORAGE_MANIFEST_CACHE_KEY = 'linguaforge:hostedCatalogManifestCache';
+export const LEGACY_LOCAL_STORAGE_MANIFEST_CACHE_KEY = 'linguaforge:hostedManifestCacheV1';
 
 export const DEFAULT_HOSTED_MANIFEST_URL =
   'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v5.0/manifest.json';
 
-export const LEGACY_DEFAULT_HOSTED_MANIFEST_URLS = new Set<string>([
-  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v3.2/manifest.json',
-  'https://cdn.jsdelivr.net/gh/Diver-ag/linguaforge-packs@v4.0/manifest.json',
-]);
+const FORMER_DEFAULT_HOSTED_MANIFEST_REGEX =
+  /^https?:\/\/cdn\.jsdelivr\.net\/gh\/Diver-ag\/linguaforge-packs@[^/?#]+\/(?:packs\/)?manifest\.json(?:[?#].*)?$/i;
+
+export function isFormerDefaultHostedManifestUrl(url?: string | null): boolean {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  return FORMER_DEFAULT_HOSTED_MANIFEST_REGEX.test(trimmed);
+}
+
+export async function clearHostedManifestCache(): Promise<void> {
+  try {
+    await Promise.all([
+      db.settings.delete(HOSTED_MANIFEST_CACHE_KEY),
+      db.settings.delete(LEGACY_HOSTED_MANIFEST_CACHE_KEY),
+    ]);
+  } catch {
+    // Ignore DB errors
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(LOCAL_STORAGE_MANIFEST_CACHE_KEY);
+      localStorage.removeItem(LEGACY_LOCAL_STORAGE_MANIFEST_CACHE_KEY);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+}
 
 export interface DeveloperSettings {
   showDeveloperTools: boolean;
   includeDemoData: boolean;
   hostedManifestUrl: string;
+  hostedManifestUrlIsCustom: boolean;
+}
+
+interface StoredDeveloperSettings {
+  showDeveloperTools: boolean;
+  includeDemoData: boolean;
+  hostedManifestUrl?: string;
+  hostedManifestUrlIsCustom: boolean;
 }
 
 export const DEFAULT_DEVELOPER_SETTINGS: DeveloperSettings = {
   showDeveloperTools: false,
   includeDemoData: false,
   hostedManifestUrl: DEFAULT_HOSTED_MANIFEST_URL,
+  hostedManifestUrlIsCustom: false,
 };
 
 export function normalizeStudySettings(raw?: Partial<StudySettings> | null): StudySettings {
@@ -174,36 +213,141 @@ export async function saveStudySettings(patch: Partial<StudySettings>): Promise<
   return next;
 }
 
-export async function getDeveloperSettings(): Promise<DeveloperSettings> {
+/**
+ * Migrates stored hosted catalog addresses in db.settings (`developerSettings` and legacy `packManifestUrl`):
+ * - Any former Diver-ag/linguaforge-packs@<ref> default URL is deleted so DEFAULT_HOSTED_MANIFEST_URL applies.
+ * - A pre-flag custom URL on another host is upgraded to `hostedManifestUrlIsCustom: true`.
+ * - A stored URL explicitly marked `hostedManifestUrlIsCustom: false` is deleted and ignored.
+ * - Clears cached manifest if migration changed the effective address.
+ */
+export async function migrateHostedManifestUrlSettings(): Promise<DeveloperSettings> {
   try {
-    const item = await db.settings.get(DEVELOPER_SETTINGS_KEY);
-    const val = item?.value || {};
-    const rawUrl =
-      typeof val.hostedManifestUrl === 'string' && val.hostedManifestUrl.trim()
-        ? val.hostedManifestUrl.trim()
-        : DEFAULT_HOSTED_MANIFEST_URL;
-    const resolvedUrl = LEGACY_DEFAULT_HOSTED_MANIFEST_URLS.has(rawUrl)
-      ? DEFAULT_HOSTED_MANIFEST_URL
-      : rawUrl;
+    const [devRow, packUrlRow] = await Promise.all([
+      db.settings.get(DEVELOPER_SETTINGS_KEY),
+      db.settings.get(PACK_MANIFEST_URL_KEY),
+    ]);
+
+    const val = (devRow?.value && typeof devRow.value === 'object' ? devRow.value : {}) as Record<
+      string,
+      unknown
+    >;
+    const hasDevRow = Boolean(devRow?.value && typeof devRow.value === 'object');
+    const rawDevUrl =
+      typeof val.hostedManifestUrl === 'string' ? val.hostedManifestUrl.trim() : '';
+    const hasCustomFlag = typeof val.hostedManifestUrlIsCustom === 'boolean';
+    const rawPackUrl =
+      typeof packUrlRow?.value === 'string' ? packUrlRow.value.trim() : '';
+
+    let customUrl: string | undefined;
+    let isCustom = false;
+    let shouldUpdateDevRow = false;
+    let effectiveChanged = false;
+
+    if (hasCustomFlag && val.hostedManifestUrlIsCustom === false) {
+      isCustom = false;
+      customUrl = undefined;
+      if (rawDevUrl) {
+        shouldUpdateDevRow = true;
+        if (!isFormerDefaultHostedManifestUrl(rawDevUrl)) {
+          effectiveChanged = true;
+        }
+      }
+    } else if (rawDevUrl) {
+      if (isFormerDefaultHostedManifestUrl(rawDevUrl)) {
+        isCustom = false;
+        customUrl = undefined;
+        shouldUpdateDevRow = true;
+        if (rawDevUrl !== DEFAULT_HOSTED_MANIFEST_URL) {
+          effectiveChanged = true;
+        }
+      } else {
+        isCustom = true;
+        customUrl = rawDevUrl;
+        if (!hasCustomFlag) {
+          shouldUpdateDevRow = true;
+        }
+      }
+    }
+
+    if (rawPackUrl) {
+      if (isFormerDefaultHostedManifestUrl(rawPackUrl)) {
+        if (!isCustom && rawPackUrl !== DEFAULT_HOSTED_MANIFEST_URL) {
+          effectiveChanged = true;
+        }
+      } else if (!isCustom && !(hasCustomFlag && val.hostedManifestUrlIsCustom === false)) {
+        isCustom = true;
+        customUrl = rawPackUrl;
+        shouldUpdateDevRow = true;
+      }
+      await db.settings.delete(PACK_MANIFEST_URL_KEY).catch(() => {});
+    }
+
+    const showDeveloperTools = Boolean(val.showDeveloperTools);
+    const includeDemoData = Boolean(val.includeDemoData);
+
+    if (shouldUpdateDevRow && (hasDevRow || isCustom)) {
+      const cleaned: StoredDeveloperSettings = {
+        showDeveloperTools,
+        includeDemoData,
+        hostedManifestUrlIsCustom: isCustom,
+        ...(isCustom && customUrl ? { hostedManifestUrl: customUrl } : {}),
+      };
+      await db.settings.put({ key: DEVELOPER_SETTINGS_KEY, value: cleaned });
+    }
+
+    if (effectiveChanged) {
+      await clearHostedManifestCache();
+    }
+
     return {
-      showDeveloperTools: Boolean(val.showDeveloperTools),
-      includeDemoData: Boolean(val.includeDemoData),
-      hostedManifestUrl: resolvedUrl,
+      showDeveloperTools,
+      includeDemoData,
+      hostedManifestUrl: isCustom && customUrl ? customUrl : DEFAULT_HOSTED_MANIFEST_URL,
+      hostedManifestUrlIsCustom: isCustom,
     };
   } catch {
     return { ...DEFAULT_DEVELOPER_SETTINGS };
   }
 }
 
+export async function getDeveloperSettings(): Promise<DeveloperSettings> {
+  return migrateHostedManifestUrlSettings();
+}
+
 export async function saveDeveloperSettings(
   patch: Partial<DeveloperSettings>
 ): Promise<DeveloperSettings> {
   const current = await getDeveloperSettings();
-  const nextUrl =
-    patch.hostedManifestUrl !== undefined
-      ? patch.hostedManifestUrl.trim() || DEFAULT_HOSTED_MANIFEST_URL
-      : current.hostedManifestUrl || DEFAULT_HOSTED_MANIFEST_URL;
-  const next: DeveloperSettings = {
+  const prevEffectiveUrl = current.hostedManifestUrl;
+
+  let nextIsCustom = current.hostedManifestUrlIsCustom;
+  let nextCustomUrl: string | undefined = current.hostedManifestUrlIsCustom
+    ? current.hostedManifestUrl
+    : undefined;
+
+  if (patch.hostedManifestUrlIsCustom === false) {
+    nextIsCustom = false;
+    nextCustomUrl = undefined;
+  } else if (patch.hostedManifestUrl !== undefined) {
+    const trimmed =
+      typeof patch.hostedManifestUrl === 'string' ? patch.hostedManifestUrl.trim() : '';
+    if (!trimmed || isFormerDefaultHostedManifestUrl(trimmed)) {
+      nextIsCustom = false;
+      nextCustomUrl = undefined;
+    } else {
+      nextIsCustom = true;
+      nextCustomUrl = trimmed;
+    }
+  } else if (
+    !nextIsCustom ||
+    !nextCustomUrl ||
+    isFormerDefaultHostedManifestUrl(nextCustomUrl)
+  ) {
+    nextIsCustom = false;
+    nextCustomUrl = undefined;
+  }
+
+  const stored: StoredDeveloperSettings = {
     showDeveloperTools:
       patch.showDeveloperTools !== undefined
         ? Boolean(patch.showDeveloperTools)
@@ -212,11 +356,33 @@ export async function saveDeveloperSettings(
       patch.includeDemoData !== undefined
         ? Boolean(patch.includeDemoData)
         : current.includeDemoData,
-    hostedManifestUrl: nextUrl,
+    hostedManifestUrlIsCustom: nextIsCustom,
+    ...(nextIsCustom && nextCustomUrl ? { hostedManifestUrl: nextCustomUrl } : {}),
   };
-  await db.settings.put({ key: DEVELOPER_SETTINGS_KEY, value: next });
+
+  await db.settings.put({ key: DEVELOPER_SETTINGS_KEY, value: stored });
+  await db.settings.delete(PACK_MANIFEST_URL_KEY).catch(() => {});
+
+  const nextEffectiveUrl =
+    nextIsCustom && nextCustomUrl ? nextCustomUrl : DEFAULT_HOSTED_MANIFEST_URL;
+  if (prevEffectiveUrl !== nextEffectiveUrl) {
+    await clearHostedManifestCache();
+  }
+
   invalidateStatsCache();
-  return next;
+  return {
+    showDeveloperTools: stored.showDeveloperTools,
+    includeDemoData: stored.includeDemoData,
+    hostedManifestUrl: nextEffectiveUrl,
+    hostedManifestUrlIsCustom: nextIsCustom,
+  };
+}
+
+export async function resetHostedManifestUrl(): Promise<DeveloperSettings> {
+  return saveDeveloperSettings({
+    hostedManifestUrl: undefined,
+    hostedManifestUrlIsCustom: false,
+  });
 }
 
 export function getEffectiveDeckLimits(

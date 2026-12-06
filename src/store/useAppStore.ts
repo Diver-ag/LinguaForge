@@ -5,7 +5,11 @@ import { getInstalledLanguageIds } from '../core/packManager';
 import { logEvent } from '../core/eventLogger';
 
 import type { ZhPinyinMode } from '../core/pinyinUtils';
-import { getStudySettings, saveStudySettings } from '../core/studySettings';
+import {
+  getStudySettings,
+  migrateHostedManifestUrlSettings,
+  saveStudySettings,
+} from '../core/studySettings';
 export type { ZhPinyinMode };
 
 export type FuriganaMode = 'always' | 'hover' | 'never';
@@ -176,6 +180,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   loadInitialSettings: async () => {
     try {
       await db.settings.bulkDelete(['geminiApiKey', 'geminiModel']).catch(() => {});
+      await migrateHostedManifestUrlSettings().catch(() => {});
 
       const langSetting = await db.settings.get('activeLanguageId');
       const themeSetting = await db.settings.get('theme');

@@ -9,6 +9,9 @@ import { getLanguagePack } from '../packs/registry';
 import { formatPackBytes } from './languagePack';
 import {
   DEFAULT_HOSTED_MANIFEST_URL,
+  HOSTED_MANIFEST_CACHE_KEY,
+  LOCAL_STORAGE_MANIFEST_CACHE_KEY,
+  clearHostedManifestCache,
   getDeveloperSettings,
 } from './studySettings';
 import {
@@ -22,7 +25,7 @@ import {
 } from './packManager';
 import { logEvent } from './eventLogger';
 
-export { DEFAULT_HOSTED_MANIFEST_URL };
+export { DEFAULT_HOSTED_MANIFEST_URL, HOSTED_MANIFEST_CACHE_KEY };
 
 export const NETWORK_NO_PROGRESS_TIMEOUT_MS = 30_000;
 export const NETWORK_TOTAL_TIMEOUT_MS = 120_000;
@@ -33,9 +36,8 @@ export const LARGE_DICT_TOTAL_TIMEOUT_MS = 600_000;
 export const FRIENDLY_SERVER_ERROR =
   "Couldn't reach the download server. Check your connection and retry.";
 
-export const HOSTED_MANIFEST_CACHE_KEY = 'hostedCatalogManifestCache';
 export const HOSTED_CREDITS_CACHE_KEY = 'hostedCreditsCache';
-const LOCAL_STORAGE_MANIFEST_KEY = 'linguaforge:hostedCatalogManifestCache';
+const LOCAL_STORAGE_MANIFEST_KEY = LOCAL_STORAGE_MANIFEST_CACHE_KEY;
 
 export type HostedFileKind =
   | 'dictionary'
@@ -520,15 +522,20 @@ export async function getHostedManifestUrl(): Promise<string> {
   return (dev.hostedManifestUrl || DEFAULT_HOSTED_MANIFEST_URL).trim() || DEFAULT_HOSTED_MANIFEST_URL;
 }
 
-export async function getCachedHostedManifest(): Promise<CachedHostedManifestEntry | null> {
+export async function getCachedHostedManifest(
+  expectedManifestUrl?: string
+): Promise<CachedHostedManifestEntry | null> {
+  const targetUrl = (expectedManifestUrl || (await getHostedManifestUrl())).trim();
+  let found: CachedHostedManifestEntry | null = null;
+
   try {
     const row = await db.settings.get(HOSTED_MANIFEST_CACHE_KEY);
     if (row?.value && typeof row.value === 'object') {
       const parsed = parseHostedCatalogManifest((row.value as any).manifest);
       if (parsed) {
-        return {
+        found = {
           manifest: parsed,
-          manifestUrl: String((row.value as any).manifestUrl || DEFAULT_HOSTED_MANIFEST_URL),
+          manifestUrl: String((row.value as any).manifestUrl || '').trim(),
           fetchedAt: Number((row.value as any).fetchedAt || Date.now()),
         };
       }
@@ -537,16 +544,16 @@ export async function getCachedHostedManifest(): Promise<CachedHostedManifestEnt
     // Fallback to localStorage
   }
 
-  if (typeof localStorage !== 'undefined') {
+  if (!found && typeof localStorage !== 'undefined') {
     try {
       const raw = localStorage.getItem(LOCAL_STORAGE_MANIFEST_KEY);
       if (raw) {
         const obj = JSON.parse(raw);
         const parsed = parseHostedCatalogManifest(obj?.manifest);
         if (parsed) {
-          return {
+          found = {
             manifest: parsed,
-            manifestUrl: String(obj.manifestUrl || DEFAULT_HOSTED_MANIFEST_URL),
+            manifestUrl: String(obj.manifestUrl || '').trim(),
             fetchedAt: Number(obj.fetchedAt || Date.now()),
           };
         }
@@ -556,7 +563,13 @@ export async function getCachedHostedManifest(): Promise<CachedHostedManifestEnt
     }
   }
 
-  return null;
+  if (!found) return null;
+  if (!found.manifestUrl || found.manifestUrl !== targetUrl) {
+    await clearHostedManifestCache();
+    return null;
+  }
+
+  return found;
 }
 
 async function saveCachedHostedManifest(entry: CachedHostedManifestEntry): Promise<void> {
@@ -586,7 +599,7 @@ export async function fetchHostedCatalogManifest(options?: {
   error?: string;
 }> {
   const targetUrl = (options?.manifestUrl || (await getHostedManifestUrl())).trim();
-  const cached = await getCachedHostedManifest();
+  const cached = await getCachedHostedManifest(targetUrl);
 
   if (typeof fetch === 'undefined') {
     return {
